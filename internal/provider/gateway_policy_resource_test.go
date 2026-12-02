@@ -980,6 +980,15 @@ variable "openai_models" {
 `),
 				ExpectError: regexp.MustCompile(`raw_config map must contain at least 1 elements and at most 1\s+elements`),
 			},
+			// null config
+			{
+				Config: cfg(`
+  raw_config = {
+    spend_cap = null
+  }
+`),
+				ExpectError: regexp.MustCompile(`Null Map Value`),
+			},
 			// invalid JSON
 			{
 				Config: cfg(`

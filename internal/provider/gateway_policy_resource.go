@@ -954,6 +954,7 @@ func (r *gatewayPolicyResource) Schema(_ context.Context, _ resource.SchemaReque
 				ElementType: jsontypes.NormalizedType{},
 				Validators: []validator.Map{
 					mapvalidator.SizeBetween(1, 1),
+					mapvalidator.NoNullValues(),
 				},
 			},
 			"subject_matchers": schema.ListNestedAttribute{
