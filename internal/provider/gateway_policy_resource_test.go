@@ -906,8 +906,8 @@ func TestAccGatewayPolicyRawConfig(t *testing.T) {
 	})
 }
 
-// TestAccGatewayPolicyRawConfigInvalidOffline checks config and raw_config validation errors.
-// These configs fail before any API request, so the provider points at an unreachable URL.
+// TestAccGatewayPolicyRawConfigInvalidOffline checks config and raw_config validation.
+// These configs only plan or fail before any API request, so the provider points at an unreachable URL.
 func TestAccGatewayPolicyRawConfigInvalidOffline(t *testing.T) {
 	if os.Getenv("TF_ACC") != "1" {
 		t.Skip("set TF_ACC=1 to run the offline Terraform acceptance test")
@@ -927,6 +927,49 @@ provider "langsmith" {
 			"langsmith": providerserver.NewProtocol6WithError(New("test")()),
 		},
 		Steps: []resource.TestStep{
+			// raw_config only known after apply
+			{
+				Config: cfg(`
+  raw_config = terraform_data.config.output
+`) + `
+resource "terraform_data" "config" {
+  input = { spend_cap = jsonencode({ window = "daily", limit_usd = 1 }) }
+}
+`,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			// config only known after apply
+			{
+				Config: cfg(`
+  config = {
+    rate_limit = { version = 1, limits = terraform_data.limits.output }
+  }
+`) + `
+resource "terraform_data" "limits" {
+  input = [{ metric = "requests", window = "minute", value = 1 }]
+}
+`,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			// model_access from a variable, which is unknown during validation
+			{
+				Config: cfg(`
+  config = {
+    model_access = {
+      providers = { openai = { access = "selected", allowed_models = var.openai_models } }
+    }
+  }
+`) + `
+variable "openai_models" {
+  type    = list(string)
+  default = ["gpt-6"]
+}
+`,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
 			// more than one policy type
 			{
 				Config: cfg(`

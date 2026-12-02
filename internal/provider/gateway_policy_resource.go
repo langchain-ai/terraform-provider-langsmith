@@ -710,14 +710,14 @@ func (gatewayPolicyModelAccessConfigValidator) MarkdownDescription(context.Conte
 }
 
 func (gatewayPolicyModelAccessConfigValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var config gatewayPolicyModel
-	diags := req.Config.Get(ctx, &config)
-	resp.Diagnostics.Append(diags...)
-	if diags.HasError() || config.Config == nil || config.Config.ModelAccess == nil {
+	var modelAccess *gatewayPolicyModelAccessConfigModel
+	// skip validation while model_access has unknown values, e.g. from variables.
+	diags := req.Config.GetAttribute(ctx, path.Root("config").AtName(gatewayPolicyTypeModelAccess), &modelAccess)
+	if diags.HasError() || modelAccess == nil {
 		return
 	}
 
-	for providerName, provider := range config.Config.ModelAccess.Providers {
+	for providerName, provider := range modelAccess.Providers {
 		providerPath := path.Root("config").AtName(gatewayPolicyTypeModelAccess).AtName("providers").AtMapKey(providerName)
 		if provider.Access.IsNull() || provider.Access.IsUnknown() {
 			continue
