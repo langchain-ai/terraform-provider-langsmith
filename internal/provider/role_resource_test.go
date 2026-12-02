@@ -105,6 +105,24 @@ func TestRoleModelFromAPIPreservesOrderWithoutHidingDrift(t *testing.T) {
 	}
 }
 
+func TestRoleModelFromAPITreatsRenamedPermissionsAsUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prior    []string
+		returned []string
+	}{
+		{"old name", []string{"runs:share", "projects:read"}, []string{"projects:read", "runs:create-public-link"}},
+		{"old and new name", []string{"datasets:share", "datasets:create-public-link"}, []string{"datasets:create-public-link"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := roleModelFromAPI(roleAPI{Permissions: tc.returned}, tc.prior)
+			if !reflect.DeepEqual(model.Permissions, tc.prior) {
+				t.Fatalf("Permissions = %#v, want %#v", model.Permissions, tc.prior)
+			}
+		})
+	}
+}
+
 func TestRoleModelFromAPIUsesEmptyPermissionsWhenResponseOmitsPermissions(t *testing.T) {
 	model := roleModelFromAPI(roleAPI{
 		ID:          "role-id",

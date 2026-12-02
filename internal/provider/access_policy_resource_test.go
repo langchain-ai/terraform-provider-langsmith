@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -74,6 +75,67 @@ func TestAccessPolicyResourceUpdate(t *testing.T) {
 		"GET /api/v1/platform/orgs/current/access-policies/policy-id",
 	}) {
 		t.Fatalf("requests = %#v", requests)
+	}
+}
+
+func TestAccessPolicyRenamedPermissionHasNoPermanentDiff(t *testing.T) {
+	group := func(permission string) accessPolicyConditionGroupModel {
+		model := sampleAccessPolicyModel().ConditionGroups[0]
+		model.Permission = types.StringValue(permission)
+		return model
+	}
+	for _, tc := range []struct {
+		name   string
+		groups []accessPolicyConditionGroupModel
+	}{
+		{"old name", []accessPolicyConditionGroupModel{group("runs:share")}},
+		{"old and new name", []accessPolicyConditionGroupModel{group("runs:share"), group("runs:create-public-link")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored []accessPolicyConditionGroup
+			resource := newAccessPolicyResourceWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method {
+				case http.MethodPost:
+					var payload accessPolicyPayload
+					decodeJSON(t, req, &payload)
+					for _, group := range payload.ConditionGroups {
+						if renamed, ok := permissionRenames[group.Permission]; ok {
+							group.Permission = renamed
+						}
+						if !slices.ContainsFunc(stored, func(existing accessPolicyConditionGroup) bool { return reflect.DeepEqual(existing, group) }) {
+							stored = append(stored, group)
+						}
+					}
+					writeJSON(t, w, accessPolicyCreateResponse{ID: "policy-id"})
+				case http.MethodGet:
+					writeJSON(t, w, accessPolicyAPI{ID: "policy-id", Name: "Production readers", Effect: "allow", ConditionGroups: stored})
+				default:
+					t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				}
+			}))
+			plan := sampleAccessPolicyModel()
+			plan.ConditionGroups = tc.groups
+
+			state, err := resource.createAccessPolicy(context.Background(), plan)
+			if err != nil {
+				t.Fatalf("createAccessPolicy() error = %v", err)
+			}
+			if len(stored) != 1 || stored[0].Permission != "runs:create-public-link" {
+				t.Fatalf("stored = %#v", stored)
+			}
+			if !reflect.DeepEqual(state.ConditionGroups, plan.ConditionGroups) {
+				t.Fatalf("state after create = %#v, want %#v", state.ConditionGroups, plan.ConditionGroups)
+			}
+
+			refreshed, err := resource.readAccessPolicy(context.Background(), "policy-id")
+			if err != nil {
+				t.Fatalf("readAccessPolicy() error = %v", err)
+			}
+			refreshed = preserveAccessPolicyOptionalShape(refreshed, state)
+			if !reflect.DeepEqual(refreshed.ConditionGroups, plan.ConditionGroups) {
+				t.Fatalf("state after refresh = %#v, want %#v", refreshed.ConditionGroups, plan.ConditionGroups)
+			}
+		})
 	}
 }
 

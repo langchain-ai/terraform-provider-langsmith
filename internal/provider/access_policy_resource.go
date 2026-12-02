@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -307,7 +309,27 @@ func preserveAccessPolicyOptionalShape(model, configured accessPolicyResourceMod
 	if model.Description.IsNull() && !configured.Description.IsNull() && !configured.Description.IsUnknown() && configured.Description.ValueString() == "" {
 		model.Description = types.StringValue("")
 	}
+	if slices.Equal(canonicalConditionGroups(model.ConditionGroups), canonicalConditionGroups(configured.ConditionGroups)) {
+		model.ConditionGroups = configured.ConditionGroups
+	}
 	return model
+}
+
+func canonicalConditionGroups(groups []accessPolicyConditionGroupModel) []string {
+	keys := make([]string, 0, len(groups))
+	for _, group := range groups {
+		permission := group.Permission.ValueString()
+		if renamed, ok := permissionRenames[permission]; ok {
+			permission = renamed
+		}
+		fields := []string{permission, group.ResourceType.ValueString()}
+		for _, condition := range group.Conditions {
+			fields = append(fields, condition.AttributeName.ValueString(), condition.AttributeKey.ValueString(), condition.Operator.ValueString(), condition.AttributeValue.ValueString())
+		}
+		keys = append(keys, strings.Join(fields, "\x00"))
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
 type nonEmptySetValidator struct{}

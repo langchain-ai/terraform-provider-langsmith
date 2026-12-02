@@ -102,26 +102,3 @@ resource "langsmith_gateway_policy" "pii_and_secrets_guard" {
     value = "00000000-0000-0000-0000-000000000000"
   }]
 }
-
-# raw_config is for policy types or config fields that the provider doesn't support yet.
-# The JSON is sent to the API as-is.
-resource "langsmith_gateway_policy" "multi_window_spend_cap" {
-  name        = "multi-window-spend-cap"
-  description = "Block requests once workspace daily or monthly spend exceeds the limit."
-  action      = "block"
-
-  raw_config = {
-    spend_cap = jsonencode({
-      version = 2
-      limits = [
-        { window = "daily", limit_usd = 10 },
-        { window = "monthly", limit_usd = 200 },
-      ]
-    })
-  }
-
-  subject_matchers = [{
-    key   = "workspace_id"
-    value = "00000000-0000-0000-0000-000000000000"
-  }]
-}

@@ -220,7 +220,7 @@ func rolePayloadFromModel(data roleResourceModel) rolePayload {
 
 func roleModelFromAPI(role roleAPI, priorPermissions []string) roleResourceModel {
 	permissions := coalesceStringSlice(role.Permissions)
-	if slices.Equal(slices.Sorted(slices.Values(permissions)), slices.Sorted(slices.Values(priorPermissions))) {
+	if slices.Equal(canonicalPermissions(permissions), canonicalPermissions(priorPermissions)) {
 		permissions = coalesceStringSlice(priorPermissions)
 	}
 	return roleResourceModel{
@@ -231,6 +231,18 @@ func roleModelFromAPI(role roleAPI, priorPermissions []string) roleResourceModel
 		OrganizationID: nullableString(role.OrganizationID),
 		Permissions:    permissions,
 	}
+}
+
+func canonicalPermissions(permissions []string) []string {
+	canonical := make([]string, 0, len(permissions))
+	for _, permission := range permissions {
+		if renamed, ok := permissionRenames[permission]; ok {
+			permission = renamed
+		}
+		canonical = append(canonical, permission)
+	}
+	slices.Sort(canonical)
+	return slices.Compact(canonical)
 }
 
 func coalesceStringSlice(values []string) []string {
