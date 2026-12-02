@@ -152,6 +152,7 @@ func (p *LangSmithProvider) Resources(ctx context.Context) []func() resource.Res
 		NewManagedToolServerResource,
 		NewManagedToolProfileResource,
 		NewManagedToolProfileCredentialResource,
+		NewManagedToolServerCredentialResource,
 		NewManagedToolKitResource,
 		NewOAuthConnectionResource,
 		NewTunnelResource,

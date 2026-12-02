@@ -66,6 +66,12 @@ type managedToolServerAPI struct {
 	Enabled     bool                           `json:"enabled"`
 	IconSource  string                         `json:"icon_source"`
 	Connection  managedToolServerConnectionAPI `json:"connection"`
+	// Whether the listing's credential owner (the caller, or the
+	// credential_owner_type the request names) has stored a credential, and
+	// its state: connected, needs_connect, needs_reconnect, or unavailable when
+	// LangSmith could not check it (has_credential is then false too).
+	HasCredential    bool   `json:"has_credential"`
+	CredentialStatus string `json:"credential_status"`
 }
 
 type managedToolServerConnectionAPI struct {
@@ -256,10 +262,16 @@ func (r *managedToolServerResource) Read(ctx context.Context, req resource.ReadR
 }
 
 func (r *managedToolServerResource) findServer(ctx context.Context, state managedToolServerModel) (managedToolServerAPI, bool, error) {
+	return findManagedToolServer(ctx, r.client, state.ID.ValueString(), workspaceOpts(state.WorkspaceID))
+}
+
+// findManagedToolServer pages through the workspace's servers for serverID.
+// opts select the workspace and, for credential status, its owner.
+func findManagedToolServer(ctx context.Context, client *langsmith.Client, serverID string, baseOpts []option.RequestOption) (managedToolServerAPI, bool, error) {
 	cursor := ""
 	seen := map[string]bool{}
 	for {
-		opts := append(workspaceOpts(state.WorkspaceID), option.WithQuery("page_size", "100"))
+		opts := append(append([]option.RequestOption{}, baseOpts...), option.WithQuery("page_size", "100"))
 		if cursor != "" {
 			opts = append(opts, option.WithQuery("cursor", cursor))
 		}
@@ -267,14 +279,14 @@ func (r *managedToolServerResource) findServer(ctx context.Context, state manage
 			Items      []managedToolServerAPI `json:"items"`
 			NextCursor *string                `json:"next_cursor"`
 		}
-		if err := r.client.Get(ctx, managedToolServersPath, nil, &page, opts...); err != nil {
+		if err := client.Get(ctx, managedToolServersPath, nil, &page, opts...); err != nil {
 			return managedToolServerAPI{}, false, err
 		}
 		if page.Items == nil {
 			return managedToolServerAPI{}, false, errors.New("LangSmith returned a server page without an items array")
 		}
 		for _, server := range page.Items {
-			if server.ID == state.ID.ValueString() {
+			if server.ID == serverID {
 				return server, true, nil
 			}
 		}
