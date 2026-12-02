@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.22](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.21...v0.0.22) (2026-12-02)
+
+
+### Features
+
+* **authz:** switch checks to the renamed permissions [resolves ENT-2053] ([c951c39](https://github.com/langchain-ai/terraform-provider-langsmith/commit/c951c3930dfb609ca6eddf0baa985695566c3c44))
+* llm-hatewyay: add `raw_config` configuration for gateway policies ([752eac5](https://github.com/langchain-ai/terraform-provider-langsmith/commit/752eac5416e85e92e2199cd3a31c16afdc8c7f66))
+* **terraform:** add langsmith_model_price resource ([8f9ed15](https://github.com/langchain-ai/terraform-provider-langsmith/commit/8f9ed15b965955476efcbf013a1a646cc73f5e0e))
+* **terraform:** manage Managed Tools workspace credentials ([e76a94e](https://github.com/langchain-ai/terraform-provider-langsmith/commit/e76a94e408e1ae51618b12ab7091131c3472a002))
+
 ## [0.0.21](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.20...v0.0.21) (2026-11-23)
 
 
