@@ -125,7 +125,6 @@ resource "langsmith_gateway_policy" "multi_window_spend_cap" {
   description = "Block requests once workspace daily or monthly spend exceeds the limit."
   action      = "block"
 
-  # spend_cap version 2 has more than one limit, which the typed spend_cap config doesn't support yet.
   raw_config = {
     spend_cap = jsonencode({
       version = 2
