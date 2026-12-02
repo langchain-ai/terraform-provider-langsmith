@@ -75,11 +75,8 @@ func (r *tracingKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				MarkdownDescription: "Nonempty set of workspace IDs as lowercase canonical UUIDs with hyphens. Scope never expands automatically. Changing this replaces the key.",
 			},
 			"expires_at": schema.StringAttribute{
-				Optional: true,
-				Validators: []frameworkvalidator.String{stringvalidator.RegexMatches(
-					regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$`),
-					"must be an RFC3339 timestamp with at most six fractional digits (microsecond precision)",
-				)},
+				Optional:            true,
+				Validators:          []frameworkvalidator.String{rfc3339MicrosecondValidator()},
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				MarkdownDescription: "Expiry timestamp in RFC3339 format with at most six fractional digits (microsecond precision). Required when organization or deployment policy limits key lifetime. Changing this replaces the key.",
 			},
@@ -178,12 +175,7 @@ func (r *tracingKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	model.Key = state.Key
-	// Equivalent RFC3339 spellings must not trigger replacement after refresh.
-	oldExpiry, oldErr := time.Parse(time.RFC3339Nano, state.ExpiresAt.ValueString())
-	newExpiry, newErr := time.Parse(time.RFC3339Nano, model.ExpiresAt.ValueString())
-	if oldErr == nil && newErr == nil && oldExpiry.Equal(newExpiry) {
-		model.ExpiresAt = state.ExpiresAt
-	}
+	model.ExpiresAt = rfc3339StateValue(result.ExpiresAt, state.ExpiresAt)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
@@ -206,6 +198,52 @@ func (r *tracingKeyResource) ImportState(ctx context.Context, req resource.Impor
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
 
+// rfc3339MicrosecondPattern allows trailing zeros past the sixth fractional
+// digit, which still name an exact microsecond.
+var rfc3339MicrosecondPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6}0*)?(Z|[+-]\d{2}:\d{2})$`)
+
+// rfc3339MicrosecondValidator accepts real dates that Postgres stores without
+// rounding, so the API returns the same instant.
+func rfc3339MicrosecondValidator() frameworkvalidator.String {
+	return rfc3339MicrosecondStringValidator{}
+}
+
+type rfc3339MicrosecondStringValidator struct{}
+
+func (rfc3339MicrosecondStringValidator) Description(context.Context) string {
+	return "must be a valid RFC3339 timestamp with at most six fractional digits (microsecond precision), not counting trailing zeros"
+}
+
+func (v rfc3339MicrosecondStringValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v rfc3339MicrosecondStringValidator) ValidateString(ctx context.Context, req frameworkvalidator.StringRequest, resp *frameworkvalidator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if _, err := time.Parse(time.RFC3339Nano, value); err != nil || !rfc3339MicrosecondPattern.MatchString(value) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid timestamp", fmt.Sprintf("%q %s.", value, v.Description(ctx)))
+	}
+}
+
+// rfc3339StateValue keeps the prior value when the API returns the same
+// instant in another offset, so equivalent spellings never show a diff.
+func rfc3339StateValue(apiValue *string, prior types.String) types.String {
+	if apiValue == nil {
+		return types.StringNull()
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, *apiValue)
+	if err != nil {
+		return types.StringValue(*apiValue)
+	}
+	if previous, err := time.Parse(time.RFC3339Nano, prior.ValueString()); err == nil && previous.Equal(parsed) {
+		return prior
+	}
+	return types.StringValue(parsed.UTC().Format(time.RFC3339Nano))
+}
+
 func tracingKeyPath(id string) string {
 	return "api/v1/orgs/current/tracing-keys/" + url.PathEscape(id)
 }
@@ -214,14 +252,10 @@ func tracingKeyModelFromAPI(ctx context.Context, result tracingKeyAPIResponse) (
 	workspaces, diagnostics := types.SetValueFrom(ctx, types.StringType, result.WorkspaceIDs)
 	names, nameDiagnostics := types.SetValueFrom(ctx, types.StringType, result.WorkspaceNames)
 	diagnostics.Append(nameDiagnostics...)
-	expiresAt := types.StringPointerValue(result.ExpiresAt)
-	if timestamp, err := time.Parse(time.RFC3339Nano, expiresAt.ValueString()); err == nil {
-		expiresAt = types.StringValue(timestamp.UTC().Format(time.RFC3339Nano))
-	}
 	return tracingKeyResourceModel{
 		ID: types.StringValue(result.ID), Description: types.StringValue(result.Description),
 		Workspaces: workspaces, WorkspaceNames: names,
-		ExpiresAt: expiresAt,
+		ExpiresAt: rfc3339StateValue(result.ExpiresAt, types.StringNull()),
 		Key:       types.StringNull(), ShortKey: types.StringValue(result.ShortKey),
 		CreatedAt: types.StringPointerValue(result.CreatedAt), CreatedBy: types.StringPointerValue(result.CreatedBy),
 		LastUsedAt: types.StringPointerValue(result.LastUsedAt),

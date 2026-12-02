@@ -152,7 +152,7 @@ resource "langsmith_tracing_key" "test" {
 			{
 				Config:      strings.Replace(config("Terraform tracing acceptance"), ".123456Z", ".123456789Z", 1),
 				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`at most six fractional\s+digits`),
+				ExpectError: regexp.MustCompile(`at\s+most\s+six\s+fractional\s+digits`),
 			},
 			{Config: config("Terraform tracing acceptance"), Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttrSet(address, "key"),

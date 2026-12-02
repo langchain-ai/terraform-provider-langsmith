@@ -27,6 +27,7 @@ The provider currently includes:
 - `langsmith_access_policy`, which manages ABAC access policies.
 - `langsmith_access_policy_attachment`, which attaches an access policy to a workspace role.
 - `langsmith_gateway_policy`, which manages LLM Gateway policies.
+- `langsmith_model_price`, which manages custom model prices for a workspace or an organization.
 - `langsmith_service_key`, which manages organization service keys (org-wide or workspace-scoped).
 - `langsmith_tunnel` and `langsmith_relay`, which manage organization private network connections.
 - `langsmith_deployment`, which manages the desired state of a LangGraph deployment through the LangSmith API.
