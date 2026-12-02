@@ -32,9 +32,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework-validators/boolvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -72,6 +74,7 @@ type gatewayPolicyModel struct {
 	ParentPolicyID    types.String                       `tfsdk:"parent_policy_id"`
 	PolicyType        types.String                       `tfsdk:"policy_type"`
 	Priority          types.Int64                        `tfsdk:"priority"`
+	RawConfig         map[string]jsontypes.Normalized    `tfsdk:"raw_config"`
 	SubjectMatchers   []gatewayPolicySubjectMatcherModel `tfsdk:"subject_matchers"`
 	UpdatedAt         types.String                       `tfsdk:"updated_at"`
 }
@@ -340,7 +343,8 @@ type gatewayPolicyGetAPI struct {
 // terraform model from API responses
 
 // gatewayPolicyModelFromAPI maps the API data to the state data.
-func gatewayPolicyModelFromAPI(api gatewayPolicyGetAPI) (gatewayPolicyModel, error) {
+// useRawConfig maps the API config to raw_config instead of config.
+func gatewayPolicyModelFromAPI(api gatewayPolicyGetAPI, useRawConfig bool) (gatewayPolicyModel, error) {
 	// unmarshal the subject matchers from the API.
 	matchers := make([]gatewayPolicySubjectMatcherModel, 0, len(api.SubjectMatchers))
 	for _, m := range api.SubjectMatchers {
@@ -350,7 +354,15 @@ func gatewayPolicyModelFromAPI(api gatewayPolicyGetAPI) (gatewayPolicyModel, err
 		})
 	}
 	// unmarshal the config from the API.
-	config, err := gatewayPolicyConfigModelFromAPI(api.PolicyType, api.Config)
+	var config *gatewayPolicyConfigModel
+	var rawConfig map[string]jsontypes.Normalized
+	var err error
+	// use raw_config if the plan or prior state uses it, or if the policy type has no typed config, e.g. on import.
+	if useRawConfig || !slices.Contains(gatewayPolicyTypes, api.PolicyType) {
+		rawConfig = map[string]jsontypes.Normalized{api.PolicyType: jsontypes.NewNormalizedValue(string(api.Config))}
+	} else {
+		config, err = gatewayPolicyConfigModelFromAPI(api.PolicyType, api.Config)
+	}
 	if err != nil {
 		return gatewayPolicyModel{}, err
 	}
@@ -368,6 +380,7 @@ func gatewayPolicyModelFromAPI(api gatewayPolicyGetAPI) (gatewayPolicyModel, err
 		ParentPolicyID:    nullableStringPointer(api.ParentPolicyID),
 		PolicyType:        types.StringValue(api.PolicyType),
 		Priority:          types.Int64Value(int64(api.Priority)),
+		RawConfig:         rawConfig,
 		SubjectMatchers:   matchers,
 		UpdatedAt:         nullableString(api.UpdatedAt),
 	}, nil
@@ -488,6 +501,7 @@ func gatewayPolicyConfigModelFromAPI(policyType string, raw json.RawMessage) (*g
 		// route_config, rate_limit, and the default_* variants). Reject them
 		// rather than returning a null config, which an import would otherwise
 		// write to state for a required attribute.
+		// gatewayPolicyModelFromAPI maps these policy types to raw_config instead.
 		return nil, fmt.Errorf(
 			"policy_type %q is not supported by this provider; supported types: %s",
 			policyType, strings.Join(gatewayPolicyTypes, ", "),
@@ -544,6 +558,10 @@ func gatewayPolicyUpdateAPIFromModel(plan gatewayPolicyModel) (gatewayPolicyUpda
 
 // gatewayPolicyConfigAPIFromModel converts the plan model to the config API request.
 func gatewayPolicyConfigAPIFromModel(plan gatewayPolicyModel) (string, json.RawMessage, error) {
+	// raw_config has a single policy type, see the schema validators.
+	for policyType, config := range plan.RawConfig {
+		return policyType, json.RawMessage(config.ValueString()), nil
+	}
 	if plan.Config == nil {
 		return "", nil, fmt.Errorf("config is required")
 	}
@@ -761,8 +779,8 @@ func (r *gatewayPolicyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required: true,
 			},
 			"config": schema.SingleNestedAttribute{
-				Description: "The config of the gateway policy. Exactly one typed child is set.",
-				Required:    true,
+				Description: "The config of the gateway policy. Exactly one typed child is set. Exactly one of config or raw_config is required.",
+				Optional:    true,
 				Attributes: map[string]schema.Attribute{
 					gatewayPolicyTypeSpendCap:         gatewayPolicySpendCapConfigSchema,
 					gatewayPolicyTypeDefaultSpendCap:  gatewayPolicySpendCapConfigSchema,
@@ -926,6 +944,18 @@ func (r *gatewayPolicyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Computed:    true,
 				Default:     int64default.StaticInt64(0),
 			},
+			"raw_config": schema.MapAttribute{
+				MarkdownDescription: "Config for any policy type as JSON, including types this provider doesn't have a typed config for yet. " +
+					"Has one key, the policy type, with the config from `jsonencode({ ... })`, " +
+					"e.g. `raw_config = { spend_cap = jsonencode({ window = \"daily\", limit_usd = 10 }) }`. " +
+					"The JSON is sent as-is to the API. Exactly one of `config` or `raw_config` is required. " +
+					"To move to a typed config, replace `raw_config` with `config` using the same settings. This updates the policy in place and keeps its ID.",
+				Optional:    true,
+				ElementType: jsontypes.NormalizedType{},
+				Validators: []validator.Map{
+					mapvalidator.SizeBetween(1, 1),
+				},
+			},
 			"subject_matchers": schema.ListNestedAttribute{
 				Description: "The subject matchers of the gateway policy",
 				Required:    true,
@@ -1068,9 +1098,10 @@ func (r *gatewayPolicyResource) ConfigValidators(ctx context.Context) []resource
 	for _, policyType := range gatewayPolicyTypes {
 		policyTypeExpressions = append(policyTypeExpressions, path.MatchRoot("config").AtName(policyType))
 	}
-	policyTypeValidator := resourcevalidator.ExactlyOneOf(policyTypeExpressions...)
+	policyTypeValidator := resourcevalidator.Conflicting(policyTypeExpressions...)
 
 	return []resource.ConfigValidator{
+		resourcevalidator.ExactlyOneOf(path.MatchRoot("config"), path.MatchRoot("raw_config")),
 		policyTypeValidator,
 		gatewayPolicyModelAccessConfigValidator{},
 	}
@@ -1098,10 +1129,15 @@ func (r *gatewayPolicyResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	// Map the API response to terraform state data
-	state, err := gatewayPolicyModelFromAPI(apiResponse)
+	state, err := gatewayPolicyModelFromAPI(apiResponse, plan.RawConfig != nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to decode gateway policy", err.Error())
 		return
+	}
+	// keep the planned raw_config, since the state after an apply must match the plan.
+	// Read shows any difference in the stored config as drift.
+	if plan.RawConfig != nil {
+		state.RawConfig = plan.RawConfig
 	}
 	// Set the state data
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -1130,7 +1166,7 @@ func (r *gatewayPolicyResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	// map the API response to state
-	newState, err := gatewayPolicyModelFromAPI(apiData)
+	newState, err := gatewayPolicyModelFromAPI(apiData, currentState.RawConfig != nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to decode gateway policy", err.Error())
 		return
@@ -1168,10 +1204,15 @@ func (r *gatewayPolicyResource) Update(ctx context.Context, req resource.UpdateR
 	}
 	// Map the API response to terraform state data. The response is authoritative:
 	// a PATCH to the API also refreshes updated_at and potentially clears parent_policy_id.
-	state, err := gatewayPolicyModelFromAPI(apiResponse)
+	state, err := gatewayPolicyModelFromAPI(apiResponse, plan.RawConfig != nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to decode gateway policy", err.Error())
 		return
+	}
+	// keep the planned raw_config, since the state after an apply must match the plan.
+	// Read shows any difference in the stored config as drift.
+	if plan.RawConfig != nil {
+		state.RawConfig = plan.RawConfig
 	}
 	// save the updated state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
