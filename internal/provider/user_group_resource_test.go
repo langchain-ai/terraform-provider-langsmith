@@ -190,7 +190,9 @@ func (b *userGroupBackend) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		b.next++
-		group := &userGroupAPI{ID: fmt.Sprintf("group-%d", b.next), OrganizationID: "org-1", Name: payload["name"].(string), Description: payload["description"].(string)}
+		name, _ := payload["name"].(string)
+		description, _ := payload["description"].(string)
+		group := &userGroupAPI{ID: fmt.Sprintf("group-%d", b.next), OrganizationID: "org-1", Name: name, Description: description}
 		b.groups[group.ID] = group
 		b.grants[group.ID] = map[string]string{}
 		w.WriteHeader(http.StatusCreated)
