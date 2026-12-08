@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/langchain-ai/langsmith-go"
 )
@@ -18,12 +22,20 @@ import (
 var (
 	_ resource.Resource                = &EvaluatorResource{}
 	_ resource.ResourceWithImportState = &EvaluatorResource{}
+	_ resource.ResourceWithModifyPlan  = &EvaluatorResource{}
 )
 
 const (
 	evaluatorTypeLLM  = "llm"
 	evaluatorTypeCode = "code"
 )
+
+// codeEvaluatorInputs are the values the API accepts for code_evaluator_input.
+var codeEvaluatorInputs = []string{"thread", "all_messages", "human_ai_pairs", "first_human_last_ai", "trajectory"}
+
+// The API trims secret names, so a padded name would come back different
+// from the plan and fail the apply after the write succeeded.
+var trimmedSecretName = regexp.MustCompile(`^\S(.*\S)?$`)
 
 func NewEvaluatorResource() resource.Resource {
 	return &EvaluatorResource{}
@@ -55,8 +67,12 @@ type llmEvaluatorModel struct {
 }
 
 type codeEvaluatorModel struct {
-	Code     types.String `tfsdk:"code"`
-	Language types.String `tfsdk:"language"`
+	Code                    types.String `tfsdk:"code"`
+	Language                types.String `tfsdk:"language"`
+	AdvancedFeaturesEnabled types.Bool   `tfsdk:"advanced_features_enabled"`
+	Dependencies            types.String `tfsdk:"dependencies"`
+	CodeEvaluatorInput      types.String `tfsdk:"code_evaluator_input"`
+	WorkspaceSecretsKeys    types.Set    `tfsdk:"workspace_secrets_keys"`
 }
 
 type evaluatorAPI struct {
@@ -79,8 +95,12 @@ type llmEvaluatorAPI struct {
 }
 
 type codeEvaluatorAPI struct {
-	Code     string `json:"code"`
-	Language string `json:"language,omitempty"`
+	Code                    string   `json:"code"`
+	Language                string   `json:"language,omitempty"`
+	AdvancedFeaturesEnabled *bool    `json:"advanced_features_enabled,omitempty"`
+	Dependencies            *string  `json:"dependencies,omitempty"`
+	CodeEvaluatorInput      *string  `json:"code_evaluator_input,omitempty"`
+	WorkspaceSecretsKeys    []string `json:"workspace_secrets_keys,omitempty"`
 }
 
 type createEvaluatorRequest struct {
@@ -91,9 +111,11 @@ type createEvaluatorRequest struct {
 }
 
 type updateEvaluatorRequest struct {
-	Name          *string           `json:"name,omitempty"`
-	LLMEvaluator  *llmEvaluatorAPI  `json:"llm_evaluator,omitempty"`
-	CodeEvaluator *codeEvaluatorAPI `json:"code_evaluator,omitempty"`
+	Name         *string          `json:"name,omitempty"`
+	LLMEvaluator *llmEvaluatorAPI `json:"llm_evaluator,omitempty"`
+	// A map so a field removed from config can be sent as null (or []) to
+	// clear it, while fields never configured stay omitted.
+	CodeEvaluator map[string]any `json:"code_evaluator,omitempty"`
 }
 
 type evaluatorEnvelope struct {
@@ -166,6 +188,27 @@ func (r *EvaluatorResource) Schema(ctx context.Context, req resource.SchemaReque
 						Computed:            true,
 						MarkdownDescription: "Source language: `python` (default) or `javascript`.",
 					},
+					"advanced_features_enabled": schema.BoolAttribute{
+						Optional:            true,
+						MarkdownDescription: "Run the evaluator in a sandbox with network access. Required for `dependencies`, `code_evaluator_input` and `workspace_secrets_keys`. The workspace must have sandbox code evaluators enabled; the API rejects this field otherwise, even when false.",
+					},
+					"dependencies": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "Packages to install: a pip requirements file for Python, or a `package.json` for JavaScript. At most 30 entries. Changing it rebuilds the evaluator's sandbox.",
+					},
+					"code_evaluator_input": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "What a grouped run rule passes the evaluator. `thread`, `all_messages`, `human_ai_pairs` and `first_human_last_ai` are for run rules with `group_by = \"thread_id\"`, which require one of them. `trajectory` is for trajectory rules. Leave unset for evaluators that score single runs.",
+						Validators:          []validator.String{oneOfStringValidator{values: codeEvaluatorInputs}},
+					},
+					"workspace_secrets_keys": schema.SetAttribute{
+						Optional:    true,
+						ElementType: types.StringType,
+						Validators: []validator.Set{setvalidator.ValueStringsAre(
+							stringvalidator.RegexMatches(trimmedSecretName, "must be non-empty with no leading or trailing whitespace"),
+						)},
+						MarkdownDescription: "Names of workspace secrets the evaluator may use. The sandbox adds each secret as a header on requests to that secret's allowed hosts; the evaluator code never sees the value.",
+					},
 				},
 			},
 			"feedback_keys": schema.ListAttribute{
@@ -190,6 +233,44 @@ func (r *EvaluatorResource) Schema(ctx context.Context, req resource.SchemaReque
 	}
 }
 
+// ModifyPlan rejects sandbox-only fields without
+// advanced_features_enabled = true. It checks the plan rather than the config
+// so a flag kept from state by ignore_changes counts. Unknown values are
+// skipped; the apply-time check covers them.
+//
+// For an existing evaluator it only warns: Terraform plans a replacement
+// against the old state first, where ignore_changes can still hold the old
+// flag, and an error there would stop the replacement pass.
+func (r *EvaluatorResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	report := resp.Diagnostics.AddAttributeError
+	if !req.State.Raw.IsNull() {
+		report = resp.Diagnostics.AddAttributeWarning
+	}
+	codePath := path.Root("code_evaluator")
+	var advanced types.Bool
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, codePath.AtName("advanced_features_enabled"), &advanced)...)
+	if resp.Diagnostics.HasError() || advanced.IsUnknown() || advanced.ValueBool() {
+		return
+	}
+	for _, name := range []string{"dependencies", "code_evaluator_input"} {
+		var value types.String
+		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, codePath.AtName(name), &value)...)
+		if !value.IsNull() && !value.IsUnknown() {
+			report(codePath.AtName(name), "Sandbox setting requires advanced features",
+				fmt.Sprintf("`code_evaluator.%s` requires `code_evaluator.advanced_features_enabled = true`.", name))
+		}
+	}
+	var keys types.Set
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, codePath.AtName("workspace_secrets_keys"), &keys)...)
+	if !keys.IsNull() && !keys.IsUnknown() && len(keys.Elements()) > 0 {
+		report(codePath.AtName("workspace_secrets_keys"), "Sandbox setting requires advanced features",
+			"`code_evaluator.workspace_secrets_keys` requires `code_evaluator.advanced_features_enabled = true`.")
+	}
+}
+
 func (r *EvaluatorResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -209,7 +290,7 @@ func (r *EvaluatorResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	payload, err := createEvaluatorPayloadFromModel(plan)
+	payload, err := createEvaluatorPayloadFromModel(ctx, plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid LangSmith Evaluator", err.Error())
 		return
@@ -271,7 +352,7 @@ func (r *EvaluatorResource) Update(ctx context.Context, req resource.UpdateReque
 		plan.ID = state.ID
 	}
 
-	payload, err := updateEvaluatorPayloadFromModel(plan)
+	payload, err := updateEvaluatorPayloadFromModel(ctx, plan, state)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid LangSmith Evaluator", err.Error())
 		return
@@ -316,7 +397,7 @@ func (r *EvaluatorResource) ImportState(ctx context.Context, req resource.Import
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
 
-func createEvaluatorPayloadFromModel(data evaluatorModel) (createEvaluatorRequest, error) {
+func createEvaluatorPayloadFromModel(ctx context.Context, data evaluatorModel) (createEvaluatorRequest, error) {
 	evalType := data.Type.ValueString()
 	switch evalType {
 	case evaluatorTypeLLM:
@@ -342,17 +423,21 @@ func createEvaluatorPayloadFromModel(data evaluatorModel) (createEvaluatorReques
 		if data.LLMEvaluator != nil {
 			return createEvaluatorRequest{}, fmt.Errorf("`llm_evaluator` block is not allowed when type is %q", evaluatorTypeCode)
 		}
+		code, err := codeEvaluatorAPIFromModel(ctx, *data.CodeEvaluator)
+		if err != nil {
+			return createEvaluatorRequest{}, err
+		}
 		return createEvaluatorRequest{
 			Name:          data.Name.ValueString(),
 			Type:          evalType,
-			CodeEvaluator: codeEvaluatorAPIFromModel(*data.CodeEvaluator),
+			CodeEvaluator: code,
 		}, nil
 	default:
 		return createEvaluatorRequest{}, fmt.Errorf("invalid evaluator type %q (must be %q or %q)", evalType, evaluatorTypeLLM, evaluatorTypeCode)
 	}
 }
 
-func updateEvaluatorPayloadFromModel(data evaluatorModel) (updateEvaluatorRequest, error) {
+func updateEvaluatorPayloadFromModel(ctx context.Context, data, previous evaluatorModel) (updateEvaluatorRequest, error) {
 	out := updateEvaluatorRequest{}
 	if !data.Name.IsNull() && !data.Name.IsUnknown() {
 		v := data.Name.ValueString()
@@ -372,7 +457,11 @@ func updateEvaluatorPayloadFromModel(data evaluatorModel) (updateEvaluatorReques
 		if data.CodeEvaluator == nil {
 			return updateEvaluatorRequest{}, fmt.Errorf("`code_evaluator` block is required when type is %q", evaluatorTypeCode)
 		}
-		out.CodeEvaluator = codeEvaluatorAPIFromModel(*data.CodeEvaluator)
+		code, err := codeEvaluatorUpdateFromModel(ctx, *data.CodeEvaluator, previous.CodeEvaluator)
+		if err != nil {
+			return updateEvaluatorRequest{}, err
+		}
+		out.CodeEvaluator = code
 	}
 	return out, nil
 }
@@ -404,12 +493,100 @@ func llmEvaluatorAPIFromModel(data llmEvaluatorModel) (*llmEvaluatorAPI, error) 
 	return out, nil
 }
 
-func codeEvaluatorAPIFromModel(data codeEvaluatorModel) *codeEvaluatorAPI {
+func codeEvaluatorAPIFromModel(ctx context.Context, data codeEvaluatorModel) (*codeEvaluatorAPI, error) {
 	out := &codeEvaluatorAPI{Code: data.Code.ValueString()}
 	if value := stringValue(data.Language); value != "" {
 		out.Language = value
 	}
-	return out
+	// Send advanced fields only when configured: workspaces without sandbox
+	// evaluators reject them even as false or null.
+	out.AdvancedFeaturesEnabled = boolPtr(data.AdvancedFeaturesEnabled)
+	out.Dependencies = stringPtr(data.Dependencies)
+	out.CodeEvaluatorInput = stringPtr(data.CodeEvaluatorInput)
+	keys, err := setStrings(ctx, data.WorkspaceSecretsKeys)
+	if err != nil {
+		return nil, err
+	}
+	out.WorkspaceSecretsKeys = keys
+	if err := validateCodeEvaluatorAdvanced(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// codeEvaluatorUpdateFromModel builds the PATCH body. A field set in config
+// is sent; a field set before but removed from config is sent as its cleared
+// value; a field never set is omitted.
+func codeEvaluatorUpdateFromModel(ctx context.Context, data codeEvaluatorModel, previous *codeEvaluatorModel) (map[string]any, error) {
+	code, err := codeEvaluatorAPIFromModel(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"code": code.Code}
+	if code.Language != "" {
+		out["language"] = code.Language
+	}
+	var prev codeEvaluatorModel
+	if previous != nil {
+		prev = *previous
+	}
+	wasSet := func(v interface{ IsNull() bool }) bool { return previous != nil && !v.IsNull() }
+
+	if code.AdvancedFeaturesEnabled != nil {
+		out["advanced_features_enabled"] = *code.AdvancedFeaturesEnabled
+	} else if wasSet(prev.AdvancedFeaturesEnabled) {
+		out["advanced_features_enabled"] = false
+	}
+	if code.Dependencies != nil {
+		out["dependencies"] = *code.Dependencies
+	} else if wasSet(prev.Dependencies) {
+		out["dependencies"] = nil
+	}
+	if code.CodeEvaluatorInput != nil {
+		out["code_evaluator_input"] = *code.CodeEvaluatorInput
+	} else if wasSet(prev.CodeEvaluatorInput) {
+		out["code_evaluator_input"] = nil
+	}
+	if code.WorkspaceSecretsKeys != nil {
+		out["workspace_secrets_keys"] = code.WorkspaceSecretsKeys
+	} else if wasSet(prev.WorkspaceSecretsKeys) {
+		out["workspace_secrets_keys"] = []string{}
+	}
+	return out, nil
+}
+
+func validateCodeEvaluatorAdvanced(code *codeEvaluatorAPI) error {
+	if code.AdvancedFeaturesEnabled != nil && *code.AdvancedFeaturesEnabled {
+		return nil
+	}
+	for _, field := range []struct {
+		name string
+		set  bool
+	}{
+		{"dependencies", code.Dependencies != nil},
+		{"code_evaluator_input", code.CodeEvaluatorInput != nil},
+		{"workspace_secrets_keys", len(code.WorkspaceSecretsKeys) > 0},
+	} {
+		if field.set {
+			return fmt.Errorf("`code_evaluator.%s` requires `code_evaluator.advanced_features_enabled = true`", field.name)
+		}
+	}
+	return nil
+}
+
+// setStrings returns nil for a null, unknown or empty set.
+func setStrings(ctx context.Context, value types.Set) ([]string, error) {
+	if value.IsNull() || value.IsUnknown() {
+		return nil, nil
+	}
+	var out []string
+	if diags := value.ElementsAs(ctx, &out, false); diags.HasError() {
+		return nil, fmt.Errorf("invalid string set: %v", diags)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func modelFromEvaluatorAPI(ctx context.Context, api evaluatorAPI, previous evaluatorModel) (evaluatorModel, diag.Diagnostics) {
@@ -460,10 +637,9 @@ func modelFromEvaluatorAPI(ctx context.Context, api evaluatorAPI, previous evalu
 	}
 
 	if api.CodeEvaluator != nil {
-		next.CodeEvaluator = &codeEvaluatorModel{
-			Code:     types.StringValue(api.CodeEvaluator.Code),
-			Language: types.StringValue(api.CodeEvaluator.Language),
-		}
+		code, d := codeEvaluatorModelFromAPI(ctx, *api.CodeEvaluator, previous.CodeEvaluator)
+		diags.Append(d...)
+		next.CodeEvaluator = code
 	} else {
 		next.CodeEvaluator = nil
 	}
@@ -477,4 +653,56 @@ func evaluatorCollectionPath() string {
 
 func evaluatorResourcePath(id string) string {
 	return "api/v1/platform/evaluators/" + id
+}
+
+// codeEvaluatorModelFromAPI maps the API's code evaluator into state. The API
+// reports false, "" and [] for unset advanced fields; those stay null in
+// state unless the config set them, so an unconfigured field shows no diff.
+func codeEvaluatorModelFromAPI(ctx context.Context, api codeEvaluatorAPI, previous *codeEvaluatorModel) (*codeEvaluatorModel, diag.Diagnostics) {
+	var prev codeEvaluatorModel
+	if previous != nil {
+		prev = *previous
+	} else {
+		prev = codeEvaluatorModel{
+			AdvancedFeaturesEnabled: types.BoolNull(),
+			Dependencies:            types.StringNull(),
+			CodeEvaluatorInput:      types.StringNull(),
+			WorkspaceSecretsKeys:    types.SetNull(types.StringType),
+		}
+	}
+	out := &codeEvaluatorModel{
+		Code:     types.StringValue(api.Code),
+		Language: types.StringValue(api.Language),
+	}
+
+	advanced := api.AdvancedFeaturesEnabled != nil && *api.AdvancedFeaturesEnabled
+	if advanced || !prev.AdvancedFeaturesEnabled.IsNull() {
+		out.AdvancedFeaturesEnabled = types.BoolValue(advanced)
+	} else {
+		out.AdvancedFeaturesEnabled = types.BoolNull()
+	}
+
+	out.Dependencies = types.StringNull()
+	if api.Dependencies != nil && (*api.Dependencies != "" || !prev.Dependencies.IsNull()) {
+		out.Dependencies = types.StringValue(*api.Dependencies)
+	}
+
+	out.CodeEvaluatorInput = types.StringNull()
+	if api.CodeEvaluatorInput != nil && *api.CodeEvaluatorInput != "" {
+		out.CodeEvaluatorInput = types.StringValue(*api.CodeEvaluatorInput)
+	}
+
+	var diags diag.Diagnostics
+	if len(api.WorkspaceSecretsKeys) > 0 || !prev.WorkspaceSecretsKeys.IsNull() {
+		keys := api.WorkspaceSecretsKeys
+		if keys == nil {
+			keys = []string{}
+		}
+		set, d := types.SetValueFrom(ctx, types.StringType, keys)
+		diags.Append(d...)
+		out.WorkspaceSecretsKeys = set
+	} else {
+		out.WorkspaceSecretsKeys = types.SetNull(types.StringType)
+	}
+	return out, diags
 }
