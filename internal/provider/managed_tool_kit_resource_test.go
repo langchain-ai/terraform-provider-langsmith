@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +27,22 @@ func managedToolKitTool(serverID, builtin, name, exposed string) attr.Value {
 	})
 }
 
+func managedToolKitServer(serverID, builtin string, exclude ...string) attr.Value {
+	excluded := make([]attr.Value, len(exclude))
+	for i, name := range exclude {
+		excluded[i] = types.StringValue(name)
+	}
+	return types.ObjectValueMust(managedToolKitServerTypes, map[string]attr.Value{
+		"server_id":          nullableString(serverID),
+		"builtin_server_key": nullableString(builtin),
+		"exclude_tools":      types.SetValueMust(types.StringType, excluded),
+	})
+}
+
+func managedToolKitServers(servers ...attr.Value) types.Set {
+	return types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitServerTypes}, servers)
+}
+
 func managedToolKitTestModel(tools ...attr.Value) managedToolKitModel {
 	if len(tools) == 0 {
 		tools = []attr.Value{managedToolKitTool("server-b", "", "search", ""), managedToolKitTool("server-a", "", "list", "List things")}
@@ -35,6 +52,7 @@ func managedToolKitTestModel(tools ...attr.Value) managedToolKitModel {
 		Description:      types.StringValue(""),
 		ConnectionPolicy: types.StringValue("ALLOW_PARTIAL"),
 		Tools:            types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, tools),
+		Servers:          types.SetNull(types.ObjectType{AttrTypes: managedToolKitServerTypes}),
 	}
 }
 
@@ -59,6 +77,9 @@ func TestManagedToolKitLifecycle(t *testing.T) {
 				case http.MethodPost:
 					var payload map[string]json.RawMessage
 					decodeJSON(t, req, &payload)
+					if _, ok := payload["servers"]; ok {
+						t.Error("a kit without servers must not send servers")
+					}
 					wantTools := `[{"server_id":"server-a","tool_name":"list","exposed_name":"List things"},{"server_id":"server-b","tool_name":"search"}]`
 					if string(payload["scope"]) != `"workspace"` || string(payload["connection_policy"]) != `"ALLOW_PARTIAL"` || string(payload["tools"]) != wantTools {
 						t.Errorf("create payload = %s", payload)
@@ -70,6 +91,9 @@ func TestManagedToolKitLifecycle(t *testing.T) {
 					decodeJSON(t, req, &payload)
 					if _, ok := payload["scope"]; ok {
 						t.Error("update must not send scope")
+					}
+					if _, ok := payload["servers"]; ok {
+						t.Error("a kit without servers must not send servers")
 					}
 					var tools []managedToolKitToolAPI
 					if err := json.Unmarshal(payload["tools"], &tools); err != nil {
@@ -196,6 +220,179 @@ func TestManagedToolKitRejectsDuplicateTools(t *testing.T) {
 	}
 }
 
+func TestManagedToolKitValidatesServers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tools     types.Set
+		servers   types.Set
+		wantError bool
+	}{
+		{
+			name:      "no tools or servers",
+			tools:     types.SetNull(types.ObjectType{AttrTypes: managedToolKitToolTypes}),
+			servers:   types.SetNull(types.ObjectType{AttrTypes: managedToolKitServerTypes}),
+			wantError: true,
+		},
+		{
+			name:      "empty tools and empty servers",
+			tools:     types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{}),
+			servers:   managedToolKitServers(),
+			wantError: true,
+		},
+		{
+			name:    "empty tools next to servers",
+			tools:   types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{}),
+			servers: managedToolKitServers(managedToolKitServer("server-a", "")),
+		},
+		{
+			name:    "empty servers next to tools",
+			tools:   types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{managedToolKitTool("server-a", "", "search", "")}),
+			servers: managedToolKitServers(),
+		},
+		{
+			name:  "exclusion name not known until apply",
+			tools: types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{managedToolKitTool("server-a", "", "search", "")}),
+			servers: managedToolKitServers(types.ObjectValueMust(managedToolKitServerTypes, map[string]attr.Value{
+				"server_id":          types.StringValue("server-a"),
+				"builtin_server_key": types.StringNull(),
+				"exclude_tools":      types.SetValueMust(types.StringType, []attr.Value{types.StringUnknown()}),
+			})),
+		},
+		{
+			name:  "null exclusion name",
+			tools: types.SetNull(types.ObjectType{AttrTypes: managedToolKitToolTypes}),
+			servers: managedToolKitServers(types.ObjectValueMust(managedToolKitServerTypes, map[string]attr.Value{
+				"server_id":          types.StringValue("server-a"),
+				"builtin_server_key": types.StringNull(),
+				"exclude_tools":      types.SetValueMust(types.StringType, []attr.Value{types.StringNull()}),
+			})),
+			wantError: true,
+		},
+		{
+			name:    "servers only",
+			tools:   types.SetNull(types.ObjectType{AttrTypes: managedToolKitToolTypes}),
+			servers: managedToolKitServers(managedToolKitServer("server-a", "", "delete")),
+		},
+		{
+			name:      "same server linked twice",
+			tools:     types.SetNull(types.ObjectType{AttrTypes: managedToolKitToolTypes}),
+			servers:   managedToolKitServers(managedToolKitServer("server-a", ""), managedToolKitServer("server-a", "", "delete")),
+			wantError: true,
+		},
+		{
+			name:      "tool excluded and linked",
+			tools:     types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{managedToolKitTool("server-a", "", "delete", "")}),
+			servers:   managedToolKitServers(managedToolKitServer("server-a", "", "delete")),
+			wantError: true,
+		},
+		{
+			name:    "tool linked and its server linked whole",
+			tools:   types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{managedToolKitTool("server-a", "", "search", "Search")}),
+			servers: managedToolKitServers(managedToolKitServer("server-a", "", "delete")),
+		},
+		{
+			name:    "same name excluded from a built-in and linked from a server",
+			tools:   types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{managedToolKitTool("exa", "", "search", "")}),
+			servers: managedToolKitServers(managedToolKitServer("", "exa", "search")),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &managedToolKitResource{}
+			model := managedToolKitTestModel()
+			model.Tools, model.Servers = tc.tools, tc.servers
+			state := managedToolTestState(t, r, &model)
+			response := resource.ValidateConfigResponse{}
+
+			r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{Config: tfsdk.Config(state)}, &response)
+
+			if response.Diagnostics.HasError() != tc.wantError {
+				t.Fatalf("diagnostics = %v", response.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestManagedToolKitServersLifecycle(t *testing.T) {
+	ctx := context.Background()
+	var payloads []map[string]json.RawMessage
+	kit := managedToolKitAPI{ID: "kit-id", Name: "Robin", ConnectionPolicy: "ALLOW_PARTIAL", Scope: "workspace", MCPPath: "/v1/managed-tools/kits/kit-id/mcp"}
+	r := &managedToolKitResource{client: newTagTestClientWithOptions(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method {
+		case http.MethodPost, http.MethodPatch:
+			var payload map[string]json.RawMessage
+			decodeJSON(t, req, &payload)
+			payloads = append(payloads, payload)
+			if err := json.Unmarshal(payload["tools"], &kit.Tools); err != nil {
+				t.Fatal(err)
+			}
+			var servers []managedToolKitServerAPI
+			if err := json.Unmarshal(payload["servers"], &servers); err != nil {
+				t.Fatal(err)
+			}
+			kit.Servers = nil
+			for i := len(servers) - 1; i >= 0; i-- {
+				server := servers[i]
+				slices.Reverse(server.ExcludeTools)
+				kit.Servers = append(kit.Servers, server)
+			}
+			writeJSON(t, w, struct {
+				managedToolKitAPI
+				Servers []map[string]any `json:"servers"`
+			}{kit, managedToolKitServersWithPrefix(kit.Servers)})
+		case http.MethodGet:
+			writeJSON(t, w, kit)
+		}
+	}), option.WithTenantID("provider-workspace"))}
+	model := managedToolKitTestModel()
+	model.Tools = types.SetNull(types.ObjectType{AttrTypes: managedToolKitToolTypes})
+	model.Servers = managedToolKitServers(
+		managedToolKitServer("server-b", ""),
+		managedToolKitServer("", "exa", "search", "answer"),
+	)
+	state := managedToolTestState(t, r, &model)
+
+	created := resource.CreateResponse{State: tfsdk.State{Schema: state.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan(state)}, &created)
+	if created.Diagnostics.HasError() {
+		t.Fatal(created.Diagnostics)
+	}
+	read := resource.ReadResponse{State: created.State}
+	r.Read(ctx, resource.ReadRequest{State: created.State}, &read)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	var readModel managedToolKitModel
+	if diags := read.State.Get(ctx, &readModel); diags.HasError() {
+		t.Fatal(diags)
+	}
+	next := readModel
+	next.Tools = types.SetValueMust(types.ObjectType{AttrTypes: managedToolKitToolTypes}, []attr.Value{managedToolKitTool("server-b", "", "search", "")})
+	next.Servers = types.SetNull(types.ObjectType{AttrTypes: managedToolKitServerTypes})
+	plan := managedToolTestState(t, r, &next)
+	updated := resource.UpdateResponse{State: read.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan(plan), State: read.State}, &updated)
+	if updated.Diagnostics.HasError() {
+		t.Fatal(updated.Diagnostics)
+	}
+	var updatedModel managedToolKitModel
+	if diags := updated.State.Get(ctx, &updatedModel); diags.HasError() {
+		t.Fatal(diags)
+	}
+
+	if want := `[{"builtin_server_key":"exa","exclude_tools":["answer","search"]},{"server_id":"server-b","exclude_tools":[]}]`; string(payloads[0]["servers"]) != want {
+		t.Errorf("create servers = %s, want %s", payloads[0]["servers"], want)
+	}
+	if !readModel.Servers.Equal(model.Servers) || !readModel.Tools.IsNull() {
+		t.Errorf("read after create = servers %s, tools %s; want the planned servers and no tools", readModel.Servers, readModel.Tools)
+	}
+	if string(payloads[1]["servers"]) != `[]` {
+		t.Errorf("update servers = %s, want [] to unlink every server", payloads[1]["servers"])
+	}
+	if !updatedModel.Servers.IsNull() {
+		t.Errorf("servers after unlinking = %s, want null", updatedModel.Servers)
+	}
+}
+
 func TestManagedToolKitProtocolPlanning(t *testing.T) {
 	ctx := context.Background()
 	server, err := providerserver.NewProtocol6WithError(New("test")())()
@@ -239,5 +436,40 @@ func TestManagedToolKitProtocolPlanning(t *testing.T) {
 	}
 	if !planned.Equal(priorState.Raw) || len(response.RequiresReplace) != 0 {
 		t.Fatalf("no-op plan changed state: %s; replacement=%v", planned, response.RequiresReplace)
+	}
+}
+
+func managedToolKitServersWithPrefix(servers []managedToolKitServerAPI) []map[string]any {
+	withPrefix := make([]map[string]any, 0, len(servers))
+	for _, server := range servers {
+		entry := map[string]any{"exclude_tools": server.ExcludeTools, "mcp_name_prefix": "prefix_" + server.ServerID + server.BuiltinServerKey}
+		if server.ServerID != "" {
+			entry["server_id"] = server.ServerID
+		}
+		if server.BuiltinServerKey != "" {
+			entry["builtin_server_key"] = server.BuiltinServerKey
+		}
+		withPrefix = append(withPrefix, entry)
+	}
+	return withPrefix
+}
+
+func TestManagedToolKitKeepsPlannedServerIDCase(t *testing.T) {
+	previous := managedToolKitTestModel()
+	previous.Servers = managedToolKitServers(managedToolKitServer("0195A1B2-C3D4-7E5F-8A9B-0C1D2E3F4A5B", ""))
+	kit := managedToolKitAPI{
+		ID:      "kit-id",
+		Scope:   "workspace",
+		Tools:   []managedToolKitToolAPI{{ServerID: "server-a", ToolName: "list", ExposedName: "List things"}, {ServerID: "server-b", ToolName: "search"}},
+		Servers: []managedToolKitServerAPI{{ServerID: "0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", ExcludeTools: []string{}}},
+	}
+
+	next, err := managedToolKitModelFromAPI(kit, previous)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !next.Servers.Equal(previous.Servers) {
+		t.Fatalf("servers = %s, want the planned %s", next.Servers, previous.Servers)
 	}
 }

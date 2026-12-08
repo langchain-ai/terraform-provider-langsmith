@@ -3,12 +3,12 @@
 page_title: "langsmith_managed_tool_kit Resource - langsmith"
 subcategory: ""
 description: |-
-  Manages a workspace-scoped LangSmith Managed Tools kit: a named selection of tools from registered servers and built-in integrations, exposed through one MCP endpoint. Requires a user-owned API key with mcp-servers:create, mcp-servers:update, mcp-servers:delete, and mcp-servers:invoke. LangSmith checks that each linked server exists but not that each tool name exists on it. Updating tools replaces the kit's whole selection.
+  Manages a workspace-scoped LangSmith Managed Tools kit: a named selection of tools from registered servers and built-in integrations, exposed through one MCP endpoint. Requires a user-owned API key with mcp-servers:create, mcp-servers:update, mcp-servers:delete, and mcp-servers:invoke. LangSmith checks that each linked server exists but not that each tool name exists on it. Set tools, servers, or both. Updating tools or servers replaces that whole selection.
 ---
 
 # langsmith_managed_tool_kit (Resource)
 
-Manages a workspace-scoped LangSmith Managed Tools kit: a named selection of tools from registered servers and built-in integrations, exposed through one MCP endpoint. Requires a user-owned API key with `mcp-servers:create`, `mcp-servers:update`, `mcp-servers:delete`, and `mcp-servers:invoke`. LangSmith checks that each linked server exists but not that each tool name exists on it. Updating `tools` replaces the kit's whole selection.
+Manages a workspace-scoped LangSmith Managed Tools kit: a named selection of tools from registered servers and built-in integrations, exposed through one MCP endpoint. Requires a user-owned API key with `mcp-servers:create`, `mcp-servers:update`, `mcp-servers:delete`, and `mcp-servers:invoke`. LangSmith checks that each linked server exists but not that each tool name exists on it. Set `tools`, `servers`, or both. Updating `tools` or `servers` replaces that whole selection.
 
 ## Example Usage
 
@@ -30,6 +30,21 @@ resource "langsmith_managed_tool_kit" "agent" {
   ]
 }
 
+resource "langsmith_managed_tool_kit" "whole_servers" {
+  name        = "Research agent"
+  description = "Every tool of the linked servers, including ones they add later."
+
+  servers = [
+    {
+      server_id     = langsmith_managed_tool_server.api_key.id
+      exclude_tools = ["delete_ticket"]
+    },
+    {
+      builtin_server_key = "parallel"
+    },
+  ]
+}
+
 output "kit_mcp_path" {
   value = langsmith_managed_tool_kit.agent.mcp_path
 }
@@ -41,18 +56,29 @@ output "kit_mcp_path" {
 ### Required
 
 - `name` (String) Kit name.
-- `tools` (Attributes Set) Selected tools. Set exactly one of `server_id` or `builtin_server_key` per tool. (see [below for nested schema](#nestedatt--tools))
 
 ### Optional
 
 - `connection_policy` (String) `ALLOW_PARTIAL` (default) lists tools from servers the caller has not connected and asks them to connect on call; `REQUIRE_ALL` blocks tool discovery until every credential is connected.
 - `description` (String) Kit description.
+- `servers` (Attributes Set) Whole servers to link. The kit serves every tool the server lists, including tools it adds later, except those in `exclude_tools`. Set exactly one of `server_id` or `builtin_server_key` per server. A tool also linked in `tools` keeps that link's label. (see [below for nested schema](#nestedatt--servers))
+- `tools` (Attributes Set) Selected tools. Set exactly one of `server_id` or `builtin_server_key` per tool. (see [below for nested schema](#nestedatt--tools))
 - `workspace_id` (String) Workspace that owns this kit. Defaults to the provider workspace. Use `workspace_id/kit_id` when importing into a workspace other than the provider default.
 
 ### Read-Only
 
 - `id` (String) Kit ID.
 - `mcp_path` (String) Streamable HTTP MCP endpoint path for this kit.
+
+<a id="nestedatt--servers"></a>
+### Nested Schema for `servers`
+
+Optional:
+
+- `builtin_server_key` (String) LangSmith built-in integration key to link.
+- `exclude_tools` (Set of String) Tool names on the server to leave out of the kit. A tool can't be both excluded here and linked in `tools`.
+- `server_id` (String) Registered workspace server to link.
+
 
 <a id="nestedatt--tools"></a>
 ### Nested Schema for `tools`
