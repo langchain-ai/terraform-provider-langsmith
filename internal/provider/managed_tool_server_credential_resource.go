@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -16,15 +17,17 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/langchain-ai/langsmith-go"
 	"github.com/langchain-ai/langsmith-go/option"
 )
 
 var (
-	_ resource.Resource                = &managedToolServerCredentialResource{}
-	_ resource.ResourceWithConfigure   = &managedToolServerCredentialResource{}
-	_ resource.ResourceWithImportState = &managedToolServerCredentialResource{}
+	_ resource.Resource                     = &managedToolServerCredentialResource{}
+	_ resource.ResourceWithConfigure        = &managedToolServerCredentialResource{}
+	_ resource.ResourceWithImportState      = &managedToolServerCredentialResource{}
+	_ resource.ResourceWithConfigValidators = &managedToolServerCredentialResource{}
 )
 
 type managedToolServerCredentialResource struct {
@@ -36,6 +39,9 @@ type managedToolServerCredentialModel struct {
 	ServerID    types.String `tfsdk:"server_id"`
 	WorkspaceID types.String `tfsdk:"workspace_id"`
 	Fields      types.Map    `tfsdk:"fields"`
+	FieldsWO    types.Map    `tfsdk:"fields_wo"`
+	// FieldsWOVersion stands in for fields_wo, which no plan or state holds.
+	FieldsWOVersion types.Int64 `tfsdk:"fields_wo_version"`
 }
 
 func NewManagedToolServerCredentialResource() resource.Resource {
@@ -65,7 +71,7 @@ func (r *managedToolServerCredentialResource) Schema(_ context.Context, _ resour
 	nonblank := []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(`^\S+$`), "must be nonblank without whitespace")}
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Stores a secret-backed Managed Tools server's workspace credential, which every caller in the workspace uses, including people calling a kit as themselves. Storing it permanently deletes every other credential on the server (people's own and profiles') and blocks new ones; destroying this resource deletes it. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change `fields` to rewrite them. Read removes the resource from state when the server no longer holds a workspace credential, so the next apply stores it again. Requires a user-owned API key with `workspaces:credentials:manage`.",
+		MarkdownDescription: "Stores a secret-backed Managed Tools server's workspace credential, which every caller in the workspace uses, including people calling a kit as themselves. Storing it permanently deletes every other credential on the server (people's own and profiles') and blocks new ones; destroying this resource deletes it. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change `fields`, or `fields_wo_version` when the values are set write-only through `fields_wo`, to rewrite them. Read removes the resource from state when the server no longer holds a workspace credential, so the next apply stores it again. Requires a user-owned API key with `workspaces:credentials:manage`.",
 		Attributes: map[string]schema.Attribute{
 			"id":        schema.StringAttribute{Computed: true, MarkdownDescription: "`workspace_id/server_id`.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"server_id": schema.StringAttribute{Required: true, MarkdownDescription: "Workspace secret server the credential authenticates to.", Validators: nonblank, PlanModifiers: replace},
@@ -76,16 +82,23 @@ func (r *managedToolServerCredentialResource) Schema(_ context.Context, _ resour
 				PlanModifiers:       replace,
 			},
 			"fields": schema.MapAttribute{
-				Required:            true,
+				Optional:            true,
 				Sensitive:           true,
 				ElementType:         types.StringType,
-				MarkdownDescription: "Header values keyed by the server's declared `secret_headers`, including any prefix such as `Bearer `. Every declared header must be present. Values are written on create and change and never read back.",
-				Validators: []validator.Map{
-					mapvalidator.SizeAtLeast(1),
-					mapvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(`^[^\r\n\x00]*\S[^\r\n\x00]*$`), "must be nonblank without line breaks; wrap file-sourced values in trimspace()")),
-				},
+				MarkdownDescription: "Header values keyed by the server's declared `secret_headers`, including any prefix such as `Bearer `. Every declared header must be present. Values are written on create and change and never read back. Set this or `fields_wo_version`.",
+				Validators: append(credentialFieldsValidators(),
+					mapvalidator.ConflictsWith(path.MatchRoot("fields_wo"), path.MatchRoot("fields_wo_version"))),
 			},
 		},
+	}
+	for name, attribute := range writeOnlyCredentialAttributes("on create and whenever the version changes") {
+		resp.Schema.Attributes[name] = attribute
+	}
+}
+
+func (r *managedToolServerCredentialResource) ConfigValidators(context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{
+		resourcevalidator.ExactlyOneOf(path.MatchRoot("fields"), path.MatchRoot("fields_wo_version")),
 	}
 }
 
@@ -101,9 +114,13 @@ func (r *managedToolServerCredentialResource) Configure(_ context.Context, req r
 	r.client = client
 }
 
-func (r *managedToolServerCredentialResource) put(ctx context.Context, plan *managedToolServerCredentialModel) error {
+func (r *managedToolServerCredentialResource) put(ctx context.Context, plan *managedToolServerCredentialModel, config tfsdk.Config) error {
+	values, err := credentialFields(ctx, plan.Fields, plan.FieldsWOVersion, config)
+	if err != nil {
+		return err
+	}
 	fields := map[string]string{}
-	if diags := plan.Fields.ElementsAs(ctx, &fields, false); diags.HasError() {
+	if diags := values.ElementsAs(ctx, &fields, false); diags.HasError() {
 		return errors.New("decode credential fields")
 	}
 	workspaceID := plan.WorkspaceID.ValueString()
@@ -120,10 +137,11 @@ func (r *managedToolServerCredentialResource) Create(ctx context.Context, req re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.put(ctx, &plan); err != nil {
+	if err := r.put(ctx, &plan, req.Config); err != nil {
 		resp.Diagnostics.AddError("Unable to Store Managed Tool Server Credential", managedToolServerCredentialError(err))
 		return
 	}
+	plan.FieldsWO = types.MapNull(types.StringType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -170,10 +188,11 @@ func (r *managedToolServerCredentialResource) Update(ctx context.Context, req re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.put(ctx, &plan); err != nil {
+	if err := r.put(ctx, &plan, req.Config); err != nil {
 		resp.Diagnostics.AddError("Unable to Store Managed Tool Server Credential", managedToolServerCredentialError(err))
 		return
 	}
+	plan.FieldsWO = types.MapNull(types.StringType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -204,6 +223,9 @@ func (r *managedToolServerCredentialResource) ImportState(ctx context.Context, r
 // managedToolServerCredentialError omits response bodies, which can describe
 // the rejected credential, and explains the common status codes instead.
 func managedToolServerCredentialError(err error) string {
+	if errors.Is(err, errCredentialFieldsWithheld) {
+		return err.Error()
+	}
 	var apiErr *langsmith.Error
 	if !errors.As(err, &apiErr) {
 		return "LangSmith credential request failed. Details are suppressed to protect credentials; verify the configuration and connectivity."

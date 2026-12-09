@@ -49,6 +49,7 @@ type deploymentResourceModel struct {
 	EnvironmentVariables types.Map                        `tfsdk:"environment_variables"`
 	Secrets              types.Map                        `tfsdk:"secrets"`
 	SecretsVersion       types.String                     `tfsdk:"secrets_version"`
+	SecretsWOVersion     types.Int64                      `tfsdk:"secrets_wo_version"`
 	SecretsHash          types.String                     `tfsdk:"secrets_hash"`
 	SecretReferences     []deploymentSecretReferenceModel `tfsdk:"secret_references"`
 	WorkspaceID          types.String                     `tfsdk:"workspace_id"`
@@ -58,6 +59,11 @@ type deploymentResourceModel struct {
 	LatestRevisionID     types.String                     `tfsdk:"latest_revision_id"`
 	ActiveRevisionID     types.String                     `tfsdk:"active_revision_id"`
 	LatestRevisionStatus types.String                     `tfsdk:"latest_revision_status"`
+
+	// withholdEnvironment omits the environment from revision requests, so the
+	// API carries the current values over. Set at apply time when secrets_wo_version
+	// is configured, secrets is null, and the plan kept the stored digest.
+	withholdEnvironment bool `tfsdk:"-"`
 }
 
 type deploymentSourceConfigModel struct {
@@ -209,11 +215,15 @@ func (r *DeploymentResource) Schema(ctx context.Context, req resource.SchemaRequ
 				Sensitive:           true,
 				WriteOnly:           true,
 				ElementType:         types.StringType,
-				MarkdownDescription: "Write-only sensitive environment variable values, merged with `environment_variables` before sending to the deployment. Supply the complete environment across both maps; keys must not overlap. The provider hashes the combined map to detect configuration changes and remote drift without storing secret values. Omit both maps to relinquish management and preserve existing values. Omitting only this map while `environment_variables` remains configured removes secret-only entries on the next revision. The v2 API currently treats an empty combined map on update as unchanged, so the provider rejects those updates. An empty map is allowed on initial creation.",
+				MarkdownDescription: "Write-only sensitive environment variable values, merged with `environment_variables` before sending to the deployment. Supply the complete environment across both maps; keys must not overlap. The provider hashes the combined map to detect configuration changes and remote drift without storing secret values. Omit both maps to relinquish management and preserve existing values. Omitting only this map while `environment_variables` remains configured removes secret-only entries on the next revision, unless `secrets_wo_version` is set. The v2 API currently treats an empty combined map on update as unchanged, so the provider rejects those updates. An empty map is allowed on initial creation.",
 			},
 			"secrets_version": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Optional manual trigger for creating a revision carrying the current combined environment. Environment changes are detected automatically through `secrets_hash`; this argument is not required. Removing the trigger does not create a revision.",
+			},
+			"secrets_wo_version": schema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "Version of the write-only `secrets`, for configurations that read secret values only when applying. When set and `secrets` is null, the plan keeps the stored `secrets_hash` while this version and `environment_variables` are unchanged, so a plan made without the secret values shows no environment change, and revisions created for other changes keep the deployment's current environment. Changing the version, or `environment_variables`, plans a new revision that sends the combined environment; applying it requires `secrets`. When `secrets` is configured, changes are detected from the values as without a version, so a version change with identical values creates no revision. Derive the version from the secret sources, for example a hash of the files the values come from.",
 			},
 			"secrets_hash": schema.StringAttribute{
 				Computed:            true,
@@ -269,6 +279,7 @@ func (r *DeploymentResource) UpgradeState(ctx context.Context) map[int64]resourc
 	prior.Version = 0
 	delete(prior.Attributes, "workspace_id")
 	delete(prior.Attributes, "agent")
+	delete(prior.Attributes, "secrets_wo_version")
 	prior.Attributes["tenant_id"] = schema.StringAttribute{Computed: true}
 	return map[int64]resource.StateUpgrader{0: {
 		PriorSchema: &prior,
@@ -659,7 +670,7 @@ func (r *DeploymentResource) update(ctx context.Context, state, plan deploymentR
 	var payload map[string]any
 	var revision deploymentResourceRevisionAPI
 	if needsRevision {
-		if (!plan.Secrets.IsNull() || !plan.EnvironmentVariables.IsNull()) && len(secretsPayload(plan.EnvironmentVariables, plan.Secrets)) == 0 {
+		if !plan.withholdEnvironment && (!plan.Secrets.IsNull() || !plan.EnvironmentVariables.IsNull()) && len(secretsPayload(plan.EnvironmentVariables, plan.Secrets)) == 0 {
 			return state, errors.New("the v2 deployment API does not clear secrets when given an empty combined map; omit both environment_variables and secrets to preserve existing values, or supply a non-empty combined map; clearing the entire environment requires an API fix")
 		}
 		var err error
@@ -794,6 +805,7 @@ func (r *DeploymentResource) applied(ctx context.Context, id string, state, plan
 	if err != nil {
 		model = state
 		model.SecretsVersion = plan.SecretsVersion
+		model.SecretsWOVersion = plan.SecretsWOVersion
 		model.SecretsHash = plan.SecretsHash
 		model.EnvironmentVariables = plan.EnvironmentVariables
 		model.SecretReferences = plan.SecretReferences
@@ -1029,7 +1041,8 @@ func revisionPayload(m deploymentResourceModel) map[string]any {
 	}
 	// Either configured map manages the complete environment. Omitting both
 	// carries the previous revision's values over; an empty update is rejected.
-	if (!m.Secrets.IsNull() || !m.EnvironmentVariables.IsNull()) && !m.Secrets.IsUnknown() && !m.EnvironmentVariables.IsUnknown() {
+	// A withheld environment is omitted the same way.
+	if !m.withholdEnvironment && (!m.Secrets.IsNull() || !m.EnvironmentVariables.IsNull()) && !m.Secrets.IsUnknown() && !m.EnvironmentVariables.IsUnknown() {
 		p["secrets"] = secretsPayload(m.EnvironmentVariables, m.Secrets)
 	}
 	if m.SecretReferences != nil {

@@ -61,13 +61,16 @@ func (r *DeploymentResource) ModifyPlan(ctx context.Context, req resource.Modify
 		return
 	}
 	var secrets, environment types.Map
+	var version, previousVersion types.Int64
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("secrets"), &secrets)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("secrets_wo_version"), &version)...)
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("environment_variables"), &environment)...)
 	var previous types.String
 	priorEnvironment := types.MapNull(types.StringType)
 	if !req.State.Raw.IsNull() {
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("secrets_hash"), &previous)...)
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("environment_variables"), &priorEnvironment)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("secrets_wo_version"), &previousVersion)...)
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -78,6 +81,17 @@ func (r *DeploymentResource) ModifyPlan(ctx context.Context, req resource.Modify
 		return
 	}
 	managed := !secrets.IsNull() || !environment.IsNull()
+	if !version.IsNull() && secrets.IsNull() {
+		// The secret values were withheld, as in a plan that does not read them.
+		// The stored digest stands for them until the version or the public
+		// environment changes; then the digest is known only at apply.
+		managed = true
+		hash = types.StringUnknown()
+		if !req.State.Raw.IsNull() && version.Equal(previousVersion) && environment.Equal(priorEnvironment) &&
+			!previous.IsNull() && !previous.IsUnknown() {
+			hash = previous
+		}
+	}
 	if !managed {
 		hash = previous
 		if req.State.Raw.IsNull() {
@@ -148,6 +162,14 @@ func deploymentAPISecretsHash(secrets []deploymentSecretAPI) (types.String, erro
 
 func setDeploymentSecrets(plan *deploymentResourceModel, config deploymentResourceModel) error {
 	plan.Secrets = config.Secrets
+	if !config.SecretsWOVersion.IsNull() && config.Secrets.IsNull() {
+		if plan.SecretsHash.IsNull() || plan.SecretsHash.IsUnknown() {
+			return errors.New("secrets must be supplied to apply this plan: secrets_wo_version or environment_variables changed, or the deployment is new, so the combined environment has to be sent")
+		}
+		// The plan kept the stored digest: leave the deployment's environment as it is.
+		plan.withholdEnvironment = true
+		return nil
+	}
 	if config.Secrets.IsNull() && plan.EnvironmentVariables.IsNull() {
 		return nil
 	}

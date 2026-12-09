@@ -120,3 +120,115 @@ func TestDeploymentSecretsRejectChangesAfterPlanning(t *testing.T) {
 		t.Fatal("values unknown during planning did not resolve at apply")
 	}
 }
+
+// With secrets_wo_version set, a plan made without the secret values follows the
+// version and the public environment; configured values are still compared.
+func TestDeploymentSecretsVersionPlan(t *testing.T) {
+	ctx := context.Background()
+	r := &DeploymentResource{}
+	var schema resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schema)
+	public := func(value string) types.Map {
+		return types.MapValueMust(types.StringType, map[string]attr.Value{"PUBLIC": types.StringValue(value)})
+	}
+	withheld := types.MapNull(types.StringType)
+	for _, tc := range []struct {
+		name        string
+		version     types.Int64
+		environment types.Map
+		secrets     types.Map
+		changed     bool
+		unknown     bool
+	}{
+		{"withheld, same version", types.Int64Value(1), public("a"), withheld, false, false},
+		{"withheld, new version", types.Int64Value(2), public("a"), withheld, true, true},
+		{"withheld, version removed", types.Int64Null(), public("a"), withheld, true, false},
+		{"withheld, public value changed", types.Int64Value(1), public("b"), withheld, true, true},
+		{"withheld, unknown version", types.Int64Unknown(), public("a"), withheld, true, true},
+		{"supplied, same version", types.Int64Value(1), public("a"), types.MapValueMust(types.StringType, map[string]attr.Value{"KEY": types.StringValue("new")}), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := testDeploymentModel()
+			model.SourceConfig.ResourceSpec = nil
+			model.Secrets = types.MapNull(types.StringType)
+			model.SecretsVersion = types.StringNull()
+			model.SecretsWOVersion = types.Int64Value(1)
+			model.EnvironmentVariables = public("a")
+			model.SecretsHash = types.StringValue("old-hash")
+			model.LatestRevisionID = types.StringValue(testRevisionID)
+			state := tfsdk.State{Schema: schema.Schema}
+			if diags := state.Set(ctx, model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			model.SecretsWOVersion = tc.version
+			model.EnvironmentVariables = tc.environment
+			model.Secrets = tc.secrets
+			config := tfsdk.State{Schema: schema.Schema}
+			if diags := config.Set(ctx, model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			model.Secrets = types.MapNull(types.StringType)
+			planned := tfsdk.State{Schema: schema.Schema}
+			if diags := planned.Set(ctx, model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			plan := tfsdk.Plan{Schema: schema.Schema, Raw: planned.Raw}
+			response := resource.ModifyPlanResponse{Plan: plan}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				State: state, Plan: plan,
+				Config: tfsdk.Config{Schema: schema.Schema, Raw: config.Raw},
+			}, &response)
+			if response.Diagnostics.HasError() {
+				t.Fatal(response.Diagnostics)
+			}
+			var hash, revision types.String
+			if diags := response.Plan.GetAttribute(ctx, path.Root("secrets_hash"), &hash); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if diags := response.Plan.GetAttribute(ctx, path.Root("latest_revision_id"), &revision); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if hash.IsUnknown() != tc.unknown || (hash.ValueString() != "old-hash") != tc.changed {
+				t.Fatalf("planned digest %s, want changed=%t unknown=%t", hash, tc.changed, tc.unknown)
+			}
+			if revision.IsUnknown() != tc.changed {
+				t.Fatal("revision metadata must become unknown exactly when the environment changes")
+			}
+		})
+	}
+}
+
+func TestDeploymentSecretsVersionApply(t *testing.T) {
+	config := testDeploymentModel()
+	config.Secrets = types.MapNull(types.StringType)
+	config.SecretsWOVersion = types.Int64Value(1)
+	config.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{"PUBLIC": types.StringValue("a")})
+
+	plan := config
+	plan.SecretsHash = types.StringValue("stored-hash")
+	if err := setDeploymentSecrets(&plan, config); err != nil {
+		t.Fatal(err)
+	}
+	if !plan.SecretsHash.Equal(types.StringValue("stored-hash")) {
+		t.Fatal("a withheld environment replaced the stored digest")
+	}
+	if _, ok := revisionPayload(plan)["secrets"]; ok {
+		t.Fatal("a revision without secret values must not replace the deployment's environment")
+	}
+
+	plan = config
+	plan.SecretsHash = types.StringUnknown()
+	if err := setDeploymentSecrets(&plan, config); err == nil {
+		t.Fatal("an environment change was applied without the secret values")
+	}
+
+	config.Secrets = types.MapValueMust(types.StringType, map[string]attr.Value{"KEY": types.StringValue("value")})
+	plan = config
+	plan.SecretsHash = types.StringUnknown()
+	if err := setDeploymentSecrets(&plan, config); err != nil || plan.SecretsHash.IsUnknown() {
+		t.Fatal("supplied values did not resolve the digest at apply")
+	}
+	if got := mustAs[[]map[string]string](t, revisionPayload(plan)["secrets"]); len(got) != 2 {
+		t.Fatalf("revision environment = %v, want the public and secret entries", got)
+	}
+}

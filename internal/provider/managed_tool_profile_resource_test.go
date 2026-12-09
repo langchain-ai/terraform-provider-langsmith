@@ -153,6 +153,7 @@ func managedToolProfileCredentialTestModel() managedToolProfileCredentialModel {
 		ProfileID: types.StringValue("profile-id"),
 		ServerID:  types.StringValue("server-id"),
 		Fields:    types.MapValueMust(types.StringType, map[string]attr.Value{"Authorization": types.StringValue("Bearer first")}),
+		FieldsWO:  types.MapNull(types.StringType),
 	}
 }
 
@@ -310,7 +311,7 @@ func TestManagedToolProfileCredentialMissingProfileOrCredential(t *testing.T) {
 func TestManagedToolProfileCredentialImport(t *testing.T) {
 	ctx := context.Background()
 	r := &managedToolProfileCredentialResource{}
-	state := managedToolTestState(t, r, &managedToolProfileCredentialModel{Fields: types.MapNull(types.StringType)})
+	state := managedToolTestState(t, r, &managedToolProfileCredentialModel{Fields: types.MapNull(types.StringType), FieldsWO: types.MapNull(types.StringType)})
 	for _, tc := range []struct {
 		id, workspace string
 		ok            bool
@@ -338,5 +339,56 @@ func TestManagedToolProfileCredentialImport(t *testing.T) {
 				t.Fatalf("imported = %#v", imported)
 			}
 		})
+	}
+}
+
+// fields_wo is written from configuration and never kept in state; an apply
+// that must write the credential fails while it is withheld.
+func TestManagedToolProfileCredentialWriteOnlyFields(t *testing.T) {
+	ctx := context.Background()
+	var puts []string
+	var sessions int
+	r := &managedToolProfileCredentialResource{client: newTagTestClientWithOptions(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodPut:
+			var payload struct {
+				Fields map[string]string `json:"fields"`
+			}
+			decodeJSON(t, req, &payload)
+			puts = append(puts, payload.Fields["Authorization"])
+			writeJSON(t, w, map[string]any{"id": "server-id"})
+		case strings.HasSuffix(req.URL.Path, "/credential-sessions"):
+			sessions++
+			writeJSON(t, w, map[string]any{})
+		}
+	}))}
+	model := managedToolProfileCredentialTestModel()
+	model.Fields = types.MapNull(types.StringType)
+	model.FieldsWOVersion = types.Int64Value(1)
+	plan := managedToolTestState(t, r, &model)
+	withheld := tfsdk.Config(plan)
+	model.FieldsWO = types.MapValueMust(types.StringType, map[string]attr.Value{"Authorization": types.StringValue("Bearer hidden")})
+	supplied := tfsdk.Config(managedToolTestState(t, r, &model))
+
+	created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan(plan), Config: supplied}, &created)
+	if created.Diagnostics.HasError() {
+		t.Fatal(created.Diagnostics)
+	}
+	var state managedToolProfileCredentialModel
+	if diags := created.State.Get(ctx, &state); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if !state.FieldsWO.IsNull() || !state.Fields.IsNull() || state.FieldsWOVersion.ValueInt64() != 1 {
+		t.Fatalf("state must keep only the version: fields=%v fields_wo=%v version=%v", state.Fields, state.FieldsWO, state.FieldsWOVersion)
+	}
+
+	failed := resource.UpdateResponse{State: created.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan(plan), State: created.State, Config: withheld}, &failed)
+	if !failed.Diagnostics.HasError() || !strings.Contains(failed.Diagnostics.Errors()[0].Detail(), "fields_wo must be set") {
+		t.Fatalf("withheld fields_wo must fail the write: %v", failed.Diagnostics)
+	}
+	if strings.Join(puts, ",") != "Bearer hidden" || sessions != 0 {
+		t.Fatalf("puts = %v, OAuth sessions = %d; a withheld secret credential must not connect as OAuth", puts, sessions)
 	}
 }

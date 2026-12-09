@@ -53,6 +53,7 @@ func TestManagedToolServerCredentialLifecycle(t *testing.T) {
 		ServerID:    types.StringValue("server-id"),
 		WorkspaceID: types.StringValue("resource-workspace"),
 		Fields:      fields("a1", "b1"),
+		FieldsWO:    types.MapNull(types.StringType),
 	}
 	state := managedToolTestState(t, r, &model)
 
@@ -125,6 +126,53 @@ func TestManagedToolServerCredentialLifecycle(t *testing.T) {
 		t.Fatalf("calls = %s", got)
 	}
 	if strings.Join(bodies, ",") != "a1+b1,a2+b2" {
+		t.Fatalf("bodies = %v", bodies)
+	}
+}
+
+// A workspace credential set through fields_wo is written from configuration,
+// keeps only its version in state, and fails to write while withheld.
+func TestManagedToolServerCredentialWriteOnlyFields(t *testing.T) {
+	ctx := context.Background()
+	var bodies []string
+	r := &managedToolServerCredentialResource{client: newTagTestClientWithOptions(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var payload struct {
+			Fields map[string]string `json:"fields"`
+		}
+		decodeJSON(t, req, &payload)
+		bodies = append(bodies, payload.Fields["DD_API_KEY"])
+		writeJSON(t, w, map[string]any{"id": "server-id"})
+	}))}
+	model := managedToolServerCredentialModel{
+		ServerID:        types.StringValue("server-id"),
+		WorkspaceID:     types.StringValue("resource-workspace"),
+		Fields:          types.MapNull(types.StringType),
+		FieldsWO:        types.MapNull(types.StringType),
+		FieldsWOVersion: types.Int64Value(7),
+	}
+	plan := managedToolTestState(t, r, &model)
+	withheld := tfsdk.Config(plan)
+	model.FieldsWO = types.MapValueMust(types.StringType, map[string]attr.Value{"DD_API_KEY": types.StringValue("hidden")})
+	supplied := tfsdk.Config(managedToolTestState(t, r, &model))
+
+	created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan(plan), Config: supplied}, &created)
+	if created.Diagnostics.HasError() {
+		t.Fatal(created.Diagnostics)
+	}
+	var state managedToolServerCredentialModel
+	if diags := created.State.Get(ctx, &state); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if !state.FieldsWO.IsNull() || !state.Fields.IsNull() || state.FieldsWOVersion.ValueInt64() != 7 {
+		t.Fatalf("state must keep only the version: fields=%v fields_wo=%v", state.Fields, state.FieldsWO)
+	}
+	failed := resource.UpdateResponse{State: created.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan(plan), State: created.State, Config: withheld}, &failed)
+	if !failed.Diagnostics.HasError() || !strings.Contains(failed.Diagnostics.Errors()[0].Detail(), "fields_wo must be set") {
+		t.Fatalf("withheld fields_wo must fail the write: %v", failed.Diagnostics)
+	}
+	if strings.Join(bodies, ",") != "hidden" {
 		t.Fatalf("bodies = %v", bodies)
 	}
 }

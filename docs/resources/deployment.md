@@ -26,6 +26,13 @@ variable "deployment_secrets" {
   type      = map(string)
   sensitive = true
   ephemeral = true
+  # Null in plans that should not read secrets, such as pull request plans.
+  default = null
+}
+
+variable "deployment_secrets_version" {
+  type        = number
+  description = "Changes whenever deployment_secrets changes, for example a hash of the files they come from."
 }
 
 resource "langsmith_agent" "example" {
@@ -63,6 +70,10 @@ resource "langsmith_deployment" "agent" {
   # Both maps together replace the complete API environment.
   # Secret values remain ephemeral and write-only.
   secrets = var.deployment_secrets
+
+  # While secrets is null, the plan follows this version instead of the values,
+  # so it shows no environment change until the version or the public map changes.
+  secrets_wo_version = var.deployment_secrets_version
 }
 ```
 
@@ -84,8 +95,9 @@ resource "langsmith_deployment" "agent" {
 - `environment_variables` (Map of String) Non-sensitive environment variables, stored in plaintext in Terraform plans and state. Together with `secrets`, this is the complete desired environment; updates replace the combined map. Keys must not overlap. Refresh reads only keys previously declared here and never discovers other API environment values. Keep credentials in `secrets`. Omit both maps to preserve the existing environment without managing it.
 - `name` (String) Deployment name. Specify either `name` or `agent`. Automatically generated when using `agent`. Changing a configured name replaces the deployment.
 - `secret_references` (Attributes List) References to existing Kubernetes Secrets to expose as environment variables. Only applicable to the `external_docker` source. Set this to `[]` to remove all references; removing the argument entirely leaves the previous revision's references in place. (see [below for nested schema](#nestedatt--secret_references))
-- `secrets` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only sensitive environment variable values, merged with `environment_variables` before sending to the deployment. Supply the complete environment across both maps; keys must not overlap. The provider hashes the combined map to detect configuration changes and remote drift without storing secret values. Omit both maps to relinquish management and preserve existing values. Omitting only this map while `environment_variables` remains configured removes secret-only entries on the next revision. The v2 API currently treats an empty combined map on update as unchanged, so the provider rejects those updates. An empty map is allowed on initial creation.
+- `secrets` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only sensitive environment variable values, merged with `environment_variables` before sending to the deployment. Supply the complete environment across both maps; keys must not overlap. The provider hashes the combined map to detect configuration changes and remote drift without storing secret values. Omit both maps to relinquish management and preserve existing values. Omitting only this map while `environment_variables` remains configured removes secret-only entries on the next revision, unless `secrets_wo_version` is set. The v2 API currently treats an empty combined map on update as unchanged, so the provider rejects those updates. An empty map is allowed on initial creation.
 - `secrets_version` (String) Optional manual trigger for creating a revision carrying the current combined environment. Environment changes are detected automatically through `secrets_hash`; this argument is not required. Removing the trigger does not create a revision.
+- `secrets_wo_version` (Number) Version of the write-only `secrets`, for configurations that read secret values only when applying. When set and `secrets` is null, the plan keeps the stored `secrets_hash` while this version and `environment_variables` are unchanged, so a plan made without the secret values shows no environment change, and revisions created for other changes keep the deployment's current environment. Changing the version, or `environment_variables`, plans a new revision that sends the combined environment; applying it requires `secrets`. When `secrets` is configured, changes are detected from the values as without a version, so a version change with identical values creates no revision. Derive the version from the secret sources, for example a hash of the files the values come from.
 - `workspace_id` (String) Workspace UUID. When omitted, the provider workspace is used. Changing this replaces the deployment.
 
 ### Read-Only

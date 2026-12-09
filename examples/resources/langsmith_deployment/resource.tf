@@ -2,6 +2,13 @@ variable "deployment_secrets" {
   type      = map(string)
   sensitive = true
   ephemeral = true
+  # Null in plans that should not read secrets, such as pull request plans.
+  default = null
+}
+
+variable "deployment_secrets_version" {
+  type        = number
+  description = "Changes whenever deployment_secrets changes, for example a hash of the files they come from."
 }
 
 resource "langsmith_agent" "example" {
@@ -39,4 +46,8 @@ resource "langsmith_deployment" "agent" {
   # Both maps together replace the complete API environment.
   # Secret values remain ephemeral and write-only.
   secrets = var.deployment_secrets
+
+  # While secrets is null, the plan follows this version instead of the values,
+  # so it shows no environment change until the version or the public map changes.
+  secrets_wo_version = var.deployment_secrets_version
 }

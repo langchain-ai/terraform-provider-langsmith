@@ -377,3 +377,52 @@ func TestAccSandboxRegistryCRUDLocal(t *testing.T) {
 		t.Fatalf("deleteSandboxRegistry: %v", err)
 	}
 }
+
+// password_wo is sent from configuration on create and update and never kept
+// in state; an update without it fails instead of sending an empty password.
+func TestSandboxRegistryResourceWriteOnlyPassword(t *testing.T) {
+	ctx := context.Background()
+	var sent []string
+	res := newSandboxRegistryResourceWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload sandboxRegistryPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		sent = append(sent, r.Method+" "+payload.Password)
+		writeJSON(t, w, sandboxRegistryAPI{ID: "reg-id", Name: "docker-hub", URL: "https://index.docker.io/v1/"})
+	}))
+	model := sandboxRegistryResourceModel{
+		Name:              types.StringValue("docker-hub"),
+		URL:               types.StringValue("https://index.docker.io/v1/"),
+		Username:          types.StringValue("robot"),
+		PasswordWOVersion: types.Int64Value(1),
+	}
+	plan := managedToolTestState(t, res, &model)
+	withheld := tfsdk.Config(plan)
+	model.PasswordWO = types.StringValue("hidden")
+	supplied := tfsdk.Config(managedToolTestState(t, res, &model))
+
+	created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	res.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan(plan), Config: supplied}, &created)
+	if created.Diagnostics.HasError() {
+		t.Fatal(created.Diagnostics)
+	}
+	var state sandboxRegistryResourceModel
+	if diags := created.State.Get(ctx, &state); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if !state.Password.IsNull() || !state.PasswordWO.IsNull() || state.PasswordWOVersion.ValueInt64() != 1 {
+		t.Fatalf("state must keep only the version: password=%v password_wo=%v", state.Password, state.PasswordWO)
+	}
+
+	updated := resource.UpdateResponse{State: created.State}
+	res.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan(plan), State: created.State, Config: supplied}, &updated)
+	failed := resource.UpdateResponse{State: created.State}
+	res.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan(plan), State: created.State, Config: withheld}, &failed)
+	if updated.Diagnostics.HasError() || !failed.Diagnostics.HasError() {
+		t.Fatalf("update with password_wo: %v; update without it must fail: %v", updated.Diagnostics, failed.Diagnostics)
+	}
+	if strings.Join(sent, ",") != "POST hidden,PATCH hidden" {
+		t.Fatalf("sent = %v", sent)
+	}
+}

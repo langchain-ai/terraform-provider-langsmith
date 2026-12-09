@@ -3,12 +3,12 @@
 page_title: "langsmith_managed_tool_server_credential Resource - langsmith"
 subcategory: ""
 description: |-
-  Stores a secret-backed Managed Tools server's workspace credential, which every caller in the workspace uses, including people calling a kit as themselves. Storing it permanently deletes every other credential on the server (people's own and profiles') and blocks new ones; destroying this resource deletes it. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change fields to rewrite them. Read removes the resource from state when the server no longer holds a workspace credential, so the next apply stores it again. Requires a user-owned API key with workspaces:credentials:manage.
+  Stores a secret-backed Managed Tools server's workspace credential, which every caller in the workspace uses, including people calling a kit as themselves. Storing it permanently deletes every other credential on the server (people's own and profiles') and blocks new ones; destroying this resource deletes it. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change fields, or fields_wo_version when the values are set write-only through fields_wo, to rewrite them. Read removes the resource from state when the server no longer holds a workspace credential, so the next apply stores it again. Requires a user-owned API key with workspaces:credentials:manage.
 ---
 
 # langsmith_managed_tool_server_credential (Resource)
 
-Stores a secret-backed Managed Tools server's workspace credential, which every caller in the workspace uses, including people calling a kit as themselves. Storing it permanently deletes every other credential on the server (people's own and profiles') and blocks new ones; destroying this resource deletes it. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change `fields` to rewrite them. Read removes the resource from state when the server no longer holds a workspace credential, so the next apply stores it again. Requires a user-owned API key with `workspaces:credentials:manage`.
+Stores a secret-backed Managed Tools server's workspace credential, which every caller in the workspace uses, including people calling a kit as themselves. Storing it permanently deletes every other credential on the server (people's own and profiles') and blocks new ones; destroying this resource deletes it. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change `fields`, or `fields_wo_version` when the values are set write-only through `fields_wo`, to rewrite them. Read removes the resource from state when the server no longer holds a workspace credential, so the next apply stores it again. Requires a user-owned API key with `workspaces:credentials:manage`.
 
 ## Example Usage
 
@@ -40,9 +40,16 @@ resource "langsmith_managed_tool_server_credential" "datadog" {
 
 ### Required
 
-- `fields` (Map of String, Sensitive) Header values keyed by the server's declared `secret_headers`, including any prefix such as `Bearer `. Every declared header must be present. Values are written on create and change and never read back.
 - `server_id` (String) Workspace secret server the credential authenticates to.
 - `workspace_id` (String) Workspace that owns the server and the credential. Required because the API names the workspace as the credential's owner.
+
+### Optional
+
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `fields` (Map of String, Sensitive) Header values keyed by the server's declared `secret_headers`, including any prefix such as `Bearer `. Every declared header must be present. Values are written on create and change and never read back. Set this or `fields_wo_version`.
+- `fields_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only form of `fields`, kept out of plans and state. Requires `fields_wo_version`; the values are written on create and whenever the version changes. A plan may leave it null, for example when it should not read secrets; applying a plan that writes the credential requires it.
+- `fields_wo_version` (Number) Version of `fields_wo`. Changing it rewrites the credential with the current `fields_wo`; derive it from the values' source, for example a hash of the files they come from.
 
 ### Read-Only
 

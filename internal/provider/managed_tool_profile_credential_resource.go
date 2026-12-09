@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/langchain-ai/langsmith-go"
 )
@@ -36,6 +38,9 @@ type managedToolProfileCredentialModel struct {
 	ServerID    types.String `tfsdk:"server_id"`
 	WorkspaceID types.String `tfsdk:"workspace_id"`
 	Fields      types.Map    `tfsdk:"fields"`
+	FieldsWO    types.Map    `tfsdk:"fields_wo"`
+	// FieldsWOVersion stands in for fields_wo, which no plan or state holds.
+	FieldsWOVersion types.Int64 `tfsdk:"fields_wo_version"`
 }
 
 func NewManagedToolProfileCredentialResource() resource.Resource {
@@ -54,6 +59,10 @@ func managedToolProfileCredentialSessionsPath(profileID, serverID string) string
 // must authorize in a browser, which Terraform cannot do.
 var errProfileCredentialNeedsBrowser = errors.New("the server's OAuth connection needs an admin to authorize it in a browser; only client_credentials connections can be connected by Terraform")
 
+// errCredentialFieldsWithheld reports an apply that must write a credential
+// while fields_wo is null.
+var errCredentialFieldsWithheld = errors.New("fields_wo must be set to write the credential: fields_wo_version changed or the credential is new")
+
 func (r *managedToolProfileCredentialResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_managed_tool_profile_credential"
 }
@@ -61,8 +70,9 @@ func (r *managedToolProfileCredentialResource) Metadata(_ context.Context, req r
 func (r *managedToolProfileCredentialResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	nonblank := []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(`^\S+$`), "must be nonblank without whitespace")}
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
+	attributes := writeOnlyCredentialAttributes("on create and whenever the version changes. Setting `fields_wo_version` makes the server secret-backed even while `fields_wo` is null")
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Stores a Managed Tools profile's credential for a server. For a secret-backed server (`connection_type = \"secret\"`), set `fields`. For an OAuth server whose connection uses `grant_type = \"client_credentials\"`, omit `fields`: LangSmith acquires the profile's token from the OAuth client with no browser, and acquires it again when it expires. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change `fields` to rewrite them. Requires a user-owned API key with `workspaces:credentials:manage` and `mcp-servers:invoke` for the server. A workspace credential on the server takes precedence over profile credentials.",
+		MarkdownDescription: "Stores a Managed Tools profile's credential for a server. For a secret-backed server (`connection_type = \"secret\"`), set `fields`, or the write-only `fields_wo` with `fields_wo_version` to keep the values out of plans and state. For an OAuth server whose connection uses `grant_type = \"client_credentials\"`, omit `fields`: LangSmith acquires the profile's token from the OAuth client with no browser, and acquires it again when it expires. LangSmith never returns credential values, so Terraform cannot detect values changed outside Terraform; change `fields`, or `fields_wo_version`, to rewrite them. Requires a user-owned API key with `workspaces:credentials:manage` and `mcp-servers:invoke` for the server. A workspace credential on the server takes precedence over profile credentials.",
 		Attributes: map[string]schema.Attribute{
 			"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "`profile_id/server_id`.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"profile_id":   schema.StringAttribute{Required: true, MarkdownDescription: "Profile that owns the credential.", Validators: nonblank, PlanModifiers: replace},
@@ -73,13 +83,56 @@ func (r *managedToolProfileCredentialResource) Schema(_ context.Context, _ resou
 				Sensitive:           true,
 				ElementType:         types.StringType,
 				MarkdownDescription: "Header values keyed by a secret-backed server's declared `secret_headers`, including any prefix such as `Bearer `. Every declared header must be present. Values are written on create and change and never read back. Omit for an OAuth server with a `client_credentials` connection.",
-				Validators: []validator.Map{
-					mapvalidator.SizeAtLeast(1),
-					mapvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(`^[^\r\n\x00]*\S[^\r\n\x00]*$`), "must be nonblank without line breaks; wrap file-sourced values in trimspace()")),
-				},
+				Validators: append(credentialFieldsValidators(),
+					mapvalidator.ConflictsWith(path.MatchRoot("fields_wo"), path.MatchRoot("fields_wo_version"))),
 			},
 		},
 	}
+	for name, attribute := range attributes {
+		resp.Schema.Attributes[name] = attribute
+	}
+}
+
+// writeOnlyCredentialAttributes are fields_wo and fields_wo_version, shared by
+// the profile and workspace credential resources.
+func writeOnlyCredentialAttributes(written string) map[string]schema.Attribute {
+	return map[string]schema.Attribute{
+		"fields_wo": schema.MapAttribute{
+			Optional:            true,
+			Sensitive:           true,
+			WriteOnly:           true,
+			ElementType:         types.StringType,
+			MarkdownDescription: "Write-only form of `fields`, kept out of plans and state. Requires `fields_wo_version`; the values are written " + written + ". A plan may leave it null, for example when it should not read secrets; applying a plan that writes the credential requires it.",
+			Validators:          append(credentialFieldsValidators(), mapvalidator.AlsoRequires(path.MatchRoot("fields_wo_version"))),
+		},
+		"fields_wo_version": schema.Int64Attribute{
+			Optional:            true,
+			Validators:          []validator.Int64{int64validator.ConflictsWith(path.MatchRoot("fields"))},
+			MarkdownDescription: "Version of `fields_wo`. Changing it rewrites the credential with the current `fields_wo`; derive it from the values' source, for example a hash of the files they come from.",
+		},
+	}
+}
+
+func credentialFieldsValidators() []validator.Map {
+	return []validator.Map{
+		mapvalidator.SizeAtLeast(1),
+		mapvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(`^[^\r\n\x00]*\S[^\r\n\x00]*$`), "must be nonblank without line breaks; wrap file-sourced values in trimspace()")),
+	}
+}
+
+// credentialFields returns the fields to write: fields, or the write-only
+// fields_wo from configuration when fields_wo_version is set.
+func credentialFields(ctx context.Context, fields types.Map, version types.Int64, config tfsdk.Config) (types.Map, error) {
+	if version.IsNull() {
+		return fields, nil
+	}
+	if diags := config.GetAttribute(ctx, path.Root("fields_wo"), &fields); diags.HasError() {
+		return fields, errors.New("read fields_wo from configuration")
+	}
+	if fields.IsNull() || fields.IsUnknown() {
+		return fields, errCredentialFieldsWithheld
+	}
+	return fields, nil
 }
 
 func (r *managedToolProfileCredentialResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -96,12 +149,17 @@ func (r *managedToolProfileCredentialResource) Configure(_ context.Context, req 
 
 // put stores the profile's credential: the fields for a secret-backed server,
 // or, without fields, an OAuth token LangSmith acquires with no browser.
-func (r *managedToolProfileCredentialResource) put(ctx context.Context, plan *managedToolProfileCredentialModel) error {
-	if plan.Fields.IsNull() {
+func (r *managedToolProfileCredentialResource) put(ctx context.Context, plan *managedToolProfileCredentialModel, config tfsdk.Config) error {
+	// Null fields mean an OAuth connection.
+	values, err := credentialFields(ctx, plan.Fields, plan.FieldsWOVersion, config)
+	if err != nil {
+		return err
+	}
+	if values.IsNull() {
 		return r.connect(ctx, plan)
 	}
 	fields := map[string]string{}
-	if diags := plan.Fields.ElementsAs(ctx, &fields, false); diags.HasError() {
+	if diags := values.ElementsAs(ctx, &fields, false); diags.HasError() {
 		return errors.New("decode credential fields")
 	}
 	body := map[string]any{"fields": fields}
@@ -134,10 +192,11 @@ func (r *managedToolProfileCredentialResource) Create(ctx context.Context, req r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.put(ctx, &plan); err != nil {
+	if err := r.put(ctx, &plan, req.Config); err != nil {
 		resp.Diagnostics.AddError("Unable to Store Managed Tool Profile Credential", managedToolCredentialError(err))
 		return
 	}
+	plan.FieldsWO = types.MapNull(types.StringType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -168,10 +227,11 @@ func (r *managedToolProfileCredentialResource) Update(ctx context.Context, req r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.put(ctx, &plan); err != nil {
+	if err := r.put(ctx, &plan, req.Config); err != nil {
 		resp.Diagnostics.AddError("Unable to Store Managed Tool Profile Credential", managedToolCredentialError(err))
 		return
 	}
+	plan.FieldsWO = types.MapNull(types.StringType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -211,7 +271,7 @@ func (r *managedToolProfileCredentialResource) ImportState(ctx context.Context, 
 // managedToolCredentialError omits response bodies, which can describe the
 // rejected credential, and explains the common status codes instead.
 func managedToolCredentialError(err error) string {
-	if errors.Is(err, errProfileCredentialNeedsBrowser) {
+	if errors.Is(err, errProfileCredentialNeedsBrowser) || errors.Is(err, errCredentialFieldsWithheld) {
 		return err.Error()
 	}
 	var apiErr *langsmith.Error

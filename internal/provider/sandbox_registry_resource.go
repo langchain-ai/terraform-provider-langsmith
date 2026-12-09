@@ -6,19 +6,24 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	frameworkvalidator "github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/langchain-ai/langsmith-go"
 )
 
 var (
-	_ resource.Resource                = &SandboxRegistryResource{}
-	_ resource.ResourceWithImportState = &SandboxRegistryResource{}
+	_ resource.Resource                     = &SandboxRegistryResource{}
+	_ resource.ResourceWithImportState      = &SandboxRegistryResource{}
+	_ resource.ResourceWithConfigValidators = &SandboxRegistryResource{}
 )
 
 const sandboxRegistriesPath = "api/v2/sandboxes/registries"
@@ -42,10 +47,13 @@ type sandboxRegistryResourceModel struct {
 	URL         types.String `tfsdk:"url"`
 	Username    types.String `tfsdk:"username"`
 	Password    types.String `tfsdk:"password"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	UpdatedAt   types.String `tfsdk:"updated_at"`
-	CreatedBy   types.String `tfsdk:"created_by"`
-	UpdatedBy   types.String `tfsdk:"updated_by"`
+	PasswordWO  types.String `tfsdk:"password_wo"`
+	// PasswordWOVersion stands in for password_wo, which no plan or state holds.
+	PasswordWOVersion types.Int64  `tfsdk:"password_wo_version"`
+	CreatedAt         types.String `tfsdk:"created_at"`
+	UpdatedAt         types.String `tfsdk:"updated_at"`
+	CreatedBy         types.String `tfsdk:"created_by"`
+	UpdatedBy         types.String `tfsdk:"updated_by"`
 }
 
 // sandboxRegistryPayload is the create/update request body. The same shape is
@@ -77,9 +85,10 @@ func (r *SandboxRegistryResource) Metadata(ctx context.Context, req resource.Met
 func (r *SandboxRegistryResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages a LangSmith sandbox container-image registry (workspace-scoped). Import with `<name>` or `<workspace_id>/<name>`.\n\n" +
-			"The registry credentials (`username`/`password`) are write-only: the API never " +
-			"returns them, so they are stored in (sensitive) Terraform state and cannot be " +
-			"recovered on import. Use encrypted remote state.",
+			"The API never returns the registry credentials (`username`/`password`), so they " +
+			"are stored in (sensitive) Terraform state and cannot be recovered on import. Use " +
+			"encrypted remote state, or set the password through the write-only `password_wo` " +
+			"with `password_wo_version` to keep it out of plans and state.",
 		Attributes: map[string]schema.Attribute{
 			"workspace_id": schema.StringAttribute{
 				Optional:            true,
@@ -108,10 +117,28 @@ func (r *SandboxRegistryResource) Schema(ctx context.Context, req resource.Schem
 				MarkdownDescription: "Registry username. Write-only; never returned by the API.",
 			},
 			"password": schema.StringAttribute{
-				Required:            true,
-				Sensitive:           true,
-				Validators:          []frameworkvalidator.String{nonEmptyStringValidator{}},
-				MarkdownDescription: "Registry password or token. Write-only; never returned by the API.",
+				Optional:  true,
+				Sensitive: true,
+				Validators: []frameworkvalidator.String{
+					nonEmptyStringValidator{},
+					stringvalidator.ConflictsWith(path.MatchRoot("password_wo"), path.MatchRoot("password_wo_version")),
+				},
+				MarkdownDescription: "Registry password or token, stored in (sensitive) state; never returned by the API. Set this or `password_wo_version`.",
+			},
+			"password_wo": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				Validators: []frameworkvalidator.String{
+					nonEmptyStringValidator{},
+					stringvalidator.AlsoRequires(path.MatchRoot("password_wo_version")),
+				},
+				MarkdownDescription: "Write-only registry password or token, kept out of plans and state. It is sent when the registry is created and whenever it is updated, since the API replaces the credentials on every update. Requires `password_wo_version`. A plan may leave it null, for example when it should not read secrets; applying a plan that creates or updates the registry requires it.",
+			},
+			"password_wo_version": schema.Int64Attribute{
+				Optional:            true,
+				Validators:          []frameworkvalidator.Int64{int64validator.ConflictsWith(path.MatchRoot("password"))},
+				MarkdownDescription: "Version of `password_wo`. Changing it updates the registry with the current `password_wo`; derive it from the password's source, for example a hash of the file it comes from.",
 			},
 			"created_at": schema.StringAttribute{
 				Computed:            true,
@@ -135,6 +162,38 @@ func (r *SandboxRegistryResource) Schema(ctx context.Context, req resource.Schem
 	}
 }
 
+func (r *SandboxRegistryResource) ConfigValidators(context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{
+		resourcevalidator.ExactlyOneOf(path.MatchRoot("password"), path.MatchRoot("password_wo_version")),
+	}
+}
+
+// sandboxRegistryToSend returns the plan with the password to send: password,
+// or the write-only password_wo from configuration.
+func sandboxRegistryToSend(ctx context.Context, plan sandboxRegistryResourceModel, config tfsdk.Config) (sandboxRegistryResourceModel, error) {
+	if plan.PasswordWOVersion.IsNull() {
+		return plan, nil
+	}
+	var password types.String
+	if diags := config.GetAttribute(ctx, path.Root("password_wo"), &password); diags.HasError() {
+		return plan, errors.New("read password_wo from configuration")
+	}
+	if password.IsNull() || password.IsUnknown() || password.ValueString() == "" {
+		return plan, errors.New("password_wo must be set to create or update the registry: the API replaces its credentials on every update")
+	}
+	plan.Password = password
+	return plan, nil
+}
+
+// withoutWriteOnlyPassword keeps a password that came from password_wo out of state.
+func (m sandboxRegistryResourceModel) withoutWriteOnlyPassword() sandboxRegistryResourceModel {
+	if !m.PasswordWOVersion.IsNull() {
+		m.Password = types.StringNull()
+	}
+	m.PasswordWO = types.StringNull()
+	return m
+}
+
 func (r *SandboxRegistryResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -154,7 +213,12 @@ func (r *SandboxRegistryResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
-	model, err := r.createSandboxRegistry(ctx, plan)
+	send, err := sandboxRegistryToSend(ctx, plan, req.Config)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to Create LangSmith Sandbox Registry", err.Error())
+		return
+	}
+	model, err := r.createSandboxRegistry(ctx, send)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to Create LangSmith Sandbox Registry", err.Error())
 		return
@@ -196,7 +260,12 @@ func (r *SandboxRegistryResource) Update(ctx context.Context, req resource.Updat
 		return
 	}
 
-	model, err := r.updateSandboxRegistry(ctx, currentName, plan, plan.WorkspaceID)
+	send, err := sandboxRegistryToSend(ctx, plan, req.Config)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to Update LangSmith Sandbox Registry", err.Error())
+		return
+	}
+	model, err := r.updateSandboxRegistry(ctx, currentName, send, plan.WorkspaceID)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to Update LangSmith Sandbox Registry", err.Error())
 		return
@@ -300,5 +369,5 @@ func sandboxRegistryModelFromAPI(api sandboxRegistryAPI, previous sandboxRegistr
 	next.UpdatedAt = nullableString(api.UpdatedAt)
 	next.CreatedBy = nullableString(api.CreatedBy)
 	next.UpdatedBy = nullableString(api.UpdatedBy)
-	return next
+	return next.withoutWriteOnlyPassword()
 }
