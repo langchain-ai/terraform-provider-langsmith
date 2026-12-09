@@ -145,6 +145,7 @@ func (p *LangSmithProvider) Resources(ctx context.Context) []func() resource.Res
 		NewTracingKeyResource,
 		NewUserGroupResource,
 		NewUserGroupWorkspaceGrantResource,
+		NewUserGroupAccessPolicyAttachmentResource,
 		NewWorkspaceMembershipResource,
 		NewWorkspaceRoleResource,
 		NewWorkspaceSecretResource,
