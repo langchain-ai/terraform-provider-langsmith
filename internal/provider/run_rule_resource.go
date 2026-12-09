@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/langchain-ai/langsmith-go"
 	"github.com/langchain-ai/langsmith-go/option"
@@ -305,8 +306,13 @@ func (r *RunRuleResource) Schema(ctx context.Context, req resource.SchemaRequest
 				MarkdownDescription: "Include extended run stats (feedback, tokens, cost) in the evaluator input.",
 			},
 			"group_by": schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: "Optional grouping. Only `thread_id` is currently supported.",
+				Optional: true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(
+					groupByKindChanges,
+					"Changing to or from `trajectory_id` replaces the rule.",
+					"Changing to or from `trajectory_id` replaces the rule.",
+				)},
+				MarkdownDescription: "Optional grouping: `thread_id` evaluates each thread once it goes idle; `trajectory_id` evaluates each trajectory with an evaluator that takes a trajectory (a code evaluator with `code_evaluator_input = \"trajectory\"`, or an LLM evaluator mapped to the trajectory). Trajectory rules need a session and don't support dataset sources, annotation queues, datasets, webhooks, extend-only, extended stats, few-shot examples or alignment queues. Changing to or from `trajectory_id` replaces the rule.",
 			},
 			"spend_limit": schema.SingleNestedAttribute{
 				Optional:            true,
@@ -383,6 +389,7 @@ func (r *RunRuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		return
 	}
 	modifyPlanForURLEnv(ctx, req, resp, refs)
+	resp.Diagnostics.Append(trajectoryPlanDiagnostics(ctx, req.Plan)...)
 }
 
 func (r *RunRuleResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -536,6 +543,111 @@ func (r *RunRuleResource) getRunRuleByID(ctx context.Context, ruleID string, opt
 	return runRuleAPI{}, false, nil
 }
 
+const (
+	runRuleGroupByThread     = "thread_id"
+	runRuleGroupByTrajectory = "trajectory_id"
+)
+
+// groupByKindChanges reports a move into or out of trajectory_id. The API
+// stores a rule's kind at creation and rejects an update that changes it.
+func groupByKindChanges(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	if req.State.Raw.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	before := !req.StateValue.IsNull() && req.StateValue.ValueString() == runRuleGroupByTrajectory
+	after := !req.PlanValue.IsNull() && req.PlanValue.ValueString() == runRuleGroupByTrajectory
+	resp.RequiresReplace = before != after
+}
+
+type trajectoryField struct {
+	name string
+	set  bool
+}
+
+// trajectoryFieldDiagnostics rejects fields the API refuses on trajectory
+// rules, and inline code, which the API saves as a separate evaluator so
+// the configured JSON can't round-trip through state.
+func trajectoryFieldDiagnostics(fields []trajectoryField) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for _, field := range fields {
+		if !field.set {
+			continue
+		}
+		detail := fmt.Sprintf("`%s` is not supported on rules with `group_by = \"trajectory_id\"`.", field.name)
+		if field.name == "code_evaluators_json" {
+			detail += " Define the code in a `langsmith_evaluator` with `code_evaluator_input = \"trajectory\"` and set `evaluator_id`."
+		}
+		diags.AddAttributeError(path.Root(field.name), "Invalid LangSmith Run Rule", detail)
+	}
+	return diags
+}
+
+func knownString(v types.String) bool { return !v.IsNull() && !v.IsUnknown() && v.ValueString() != "" }
+func knownTrue(v types.Bool) bool     { return !v.IsNull() && !v.IsUnknown() && v.ValueBool() }
+func knownPositive(v types.Int64) bool {
+	return !v.IsNull() && !v.IsUnknown() && v.ValueInt64() > 0
+}
+
+// validateTrajectoryRulePlan is the apply-time check on the decoded plan.
+func validateTrajectoryRulePlan(plan runRuleModel) diag.Diagnostics {
+	return trajectoryFieldDiagnostics([]trajectoryField{
+		{"dataset_id", knownString(plan.DatasetID)},
+		{"add_to_annotation_queue_id", knownString(plan.AddToAnnotationQueueID)},
+		{"add_to_dataset_id", knownString(plan.AddToDatasetID)},
+		{"add_to_dataset_prefer_correction", knownTrue(plan.AddToDatasetPreferCorrection)},
+		{"webhooks", len(plan.Webhooks) > 0},
+		{"extend_only", knownTrue(plan.ExtendOnly)},
+		{"include_extended_stats", knownTrue(plan.IncludeExtendedStats)},
+		{"num_few_shot_examples", knownPositive(plan.NumFewShotExamples)},
+		{"create_alignment_queue", knownTrue(plan.CreateAlignmentQueue)},
+		{"code_evaluators_json", knownString(plan.CodeEvaluatorsJSON)},
+	})
+}
+
+// trajectoryPlanDiagnostics runs the same check at plan time, attribute by
+// attribute so unknown values are skipped. A switch to trajectory_id replaces
+// the rule, and Terraform deletes the old rule before creating the new one,
+// so an invalid target must fail here rather than at apply.
+func trajectoryPlanDiagnostics(ctx context.Context, plan tfsdk.Plan) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var groupBy types.String
+	diags.Append(plan.GetAttribute(ctx, path.Root("group_by"), &groupBy)...)
+	if diags.HasError() || groupBy.IsUnknown() || groupBy.ValueString() != runRuleGroupByTrajectory {
+		return diags
+	}
+	str := func(name string) bool {
+		var v types.String
+		diags.Append(plan.GetAttribute(ctx, path.Root(name), &v)...)
+		return knownString(v)
+	}
+	boolean := func(name string) bool {
+		var v types.Bool
+		diags.Append(plan.GetAttribute(ctx, path.Root(name), &v)...)
+		return knownTrue(v)
+	}
+	var fewShot types.Int64
+	diags.Append(plan.GetAttribute(ctx, path.Root("num_few_shot_examples"), &fewShot)...)
+	var webhooks types.List
+	diags.Append(plan.GetAttribute(ctx, path.Root("webhooks"), &webhooks)...)
+	fields := []trajectoryField{
+		{"dataset_id", str("dataset_id")},
+		{"add_to_annotation_queue_id", str("add_to_annotation_queue_id")},
+		{"add_to_dataset_id", str("add_to_dataset_id")},
+		{"add_to_dataset_prefer_correction", boolean("add_to_dataset_prefer_correction")},
+		{"webhooks", !webhooks.IsNull() && !webhooks.IsUnknown() && len(webhooks.Elements()) > 0},
+		{"extend_only", boolean("extend_only")},
+		{"include_extended_stats", boolean("include_extended_stats")},
+		{"num_few_shot_examples", knownPositive(fewShot)},
+		{"create_alignment_queue", boolean("create_alignment_queue")},
+		{"code_evaluators_json", str("code_evaluators_json")},
+	}
+	if diags.HasError() {
+		return diags
+	}
+	diags.Append(trajectoryFieldDiagnostics(fields)...)
+	return diags
+}
+
 func validateRunRulePlan(plan runRuleModel) diag.Diagnostics {
 	var diags diag.Diagnostics
 	hasSession := !plan.SessionID.IsNull() && !plan.SessionID.IsUnknown() && plan.SessionID.ValueString() != ""
@@ -556,10 +668,14 @@ func validateRunRulePlan(plan runRuleModel) diag.Diagnostics {
 		}
 	}
 	if !plan.GroupBy.IsNull() && !plan.GroupBy.IsUnknown() {
-		if v := plan.GroupBy.ValueString(); v != "" && v != "thread_id" {
+		switch v := plan.GroupBy.ValueString(); v {
+		case "", runRuleGroupByThread:
+		case runRuleGroupByTrajectory:
+			diags.Append(validateTrajectoryRulePlan(plan)...)
+		default:
 			diags.AddError(
 				"Invalid LangSmith Run Rule",
-				fmt.Sprintf("`group_by` must be \"thread_id\" if set, got %q.", v),
+				fmt.Sprintf("`group_by` must be \"thread_id\" or \"trajectory_id\" if set, got %q.", v),
 			)
 		}
 	}

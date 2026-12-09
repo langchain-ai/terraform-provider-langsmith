@@ -8,7 +8,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // useStateForUnknownDescription is the canonical description emitted by
@@ -179,5 +183,120 @@ func TestRunRuleEvaluatorIDFollowsPriorState(t *testing.T) {
 	}
 	if next.EvaluatorID.ValueString() != savedID {
 		t.Errorf("evaluator_id = %q, want %q reflected when the user configured it", next.EvaluatorID.ValueString(), savedID)
+	}
+}
+
+func trajectoryRulePlan() runRuleModel {
+	return runRuleModel{
+		SessionID:    types.StringValue("11111111-1111-1111-1111-111111111111"),
+		SamplingRate: types.Float64Value(1),
+		EvaluatorID:  types.StringValue("eval-1"),
+		GroupBy:      types.StringValue("trajectory_id"),
+	}
+}
+
+func TestRunRuleGroupByValues(t *testing.T) {
+	for value, wantError := range map[string]bool{"thread_id": false, "trajectory_id": false, "trace_id": true} {
+		plan := trajectoryRulePlan()
+		plan.GroupBy = types.StringValue(value)
+		if d := validateRunRulePlan(plan); d.HasError() != wantError {
+			t.Errorf("group_by %q: diagnostics = %v, want error %v", value, d, wantError)
+		}
+	}
+}
+
+func TestRunRuleTrajectoryRejectsUnsupportedFields(t *testing.T) {
+	for name, edit := range map[string]func(*runRuleModel){
+		"dataset source": func(p *runRuleModel) {
+			p.SessionID = types.StringNull()
+			p.DatasetID = types.StringValue("22222222-2222-2222-2222-222222222222")
+		},
+		"annotation queue": func(p *runRuleModel) { p.AddToAnnotationQueueID = types.StringValue("q") },
+		"dataset":          func(p *runRuleModel) { p.AddToDatasetID = types.StringValue("d") },
+		"webhooks":         func(p *runRuleModel) { p.Webhooks = []runRuleWebhook{{URL: types.StringValue("https://example.com")}} },
+		"extend only":      func(p *runRuleModel) { p.ExtendOnly = types.BoolValue(true) },
+		"extended stats":   func(p *runRuleModel) { p.IncludeExtendedStats = types.BoolValue(true) },
+		"few shot":         func(p *runRuleModel) { p.NumFewShotExamples = types.Int64Value(3) },
+		"alignment queue":  func(p *runRuleModel) { p.CreateAlignmentQueue = types.BoolValue(true) },
+		"inline code": func(p *runRuleModel) {
+			p.EvaluatorID = types.StringNull()
+			p.CodeEvaluatorsJSON = types.StringValue(`[{"code":"x"}]`)
+		},
+	} {
+		plan := trajectoryRulePlan()
+		edit(&plan)
+		if d := validateRunRulePlan(plan); !d.HasError() {
+			t.Errorf("%s: expected an error on a trajectory rule", name)
+		}
+	}
+	if d := validateRunRulePlan(trajectoryRulePlan()); d.HasError() {
+		t.Fatalf("plain trajectory rule: %v", d)
+	}
+}
+
+func TestRunRuleGroupByKindChangeRequiresReplace(t *testing.T) {
+	var schemaResp resource.SchemaResponse
+	NewRunRuleResource().Schema(context.Background(), resource.SchemaRequest{}, &schemaResp)
+	// Any non-null prior state marks an existing rule; the modifier reads only
+	// StateValue and PlanValue.
+	existing := tfsdk.State{Schema: schemaResp.Schema, Raw: tftypes.NewValue(schemaResp.Schema.Type().TerraformType(context.Background()), tftypes.UnknownValue)}
+	str := func(v string) types.String {
+		if v == "" {
+			return types.StringNull()
+		}
+		return types.StringValue(v)
+	}
+	for _, tc := range []struct {
+		before, after string
+		want          bool
+	}{
+		{"thread_id", "trajectory_id", true},
+		{"trajectory_id", "thread_id", true},
+		{"trajectory_id", "", true},
+		{"", "trajectory_id", true},
+		{"thread_id", "", false},
+		{"", "thread_id", false},
+		{"trajectory_id", "trajectory_id", false},
+	} {
+		req := planmodifier.StringRequest{State: existing, StateValue: str(tc.before), PlanValue: str(tc.after)}
+		var resp stringplanmodifier.RequiresReplaceIfFuncResponse
+		groupByKindChanges(context.Background(), req, &resp)
+		if resp.RequiresReplace != tc.want {
+			t.Errorf("%q -> %q: RequiresReplace = %v, want %v", tc.before, tc.after, resp.RequiresReplace, tc.want)
+		}
+	}
+	// Create has no prior state and never replaces.
+	var resp stringplanmodifier.RequiresReplaceIfFuncResponse
+	groupByKindChanges(context.Background(), planmodifier.StringRequest{StateValue: types.StringNull(), PlanValue: types.StringValue("trajectory_id")}, &resp)
+	if resp.RequiresReplace {
+		t.Error("create: RequiresReplace = true, want false")
+	}
+}
+
+// A switch to trajectory_id replaces the rule, and Terraform deletes the old
+// rule first, so an invalid trajectory target must fail at plan time.
+func TestRunRulePlanRejectsInvalidTrajectoryTarget(t *testing.T) {
+	r := mustAs[*RunRuleResource](t, NewRunRuleResource())
+	for name, tc := range map[string]struct {
+		edit      func(*runRuleModel)
+		wantError bool
+	}{
+		"plain trajectory rule":     {edit: func(*runRuleModel) {}},
+		"annotation queue kept":     {edit: func(p *runRuleModel) { p.AddToAnnotationQueueID = types.StringValue("q") }, wantError: true},
+		"queue unknown until apply": {edit: func(p *runRuleModel) { p.AddToAnnotationQueueID = types.StringUnknown() }},
+		"thread rule with a queue is fine": {edit: func(p *runRuleModel) {
+			p.GroupBy = types.StringValue("thread_id")
+			p.AddToAnnotationQueueID = types.StringValue("q")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := trajectoryRulePlan()
+			tc.edit(&model)
+			state := managedToolTestState(t, r, &model)
+			diags := trajectoryPlanDiagnostics(context.Background(), tfsdk.Plan(state))
+			if diags.HasError() != tc.wantError {
+				t.Fatalf("diagnostics = %v, want error %v", diags, tc.wantError)
+			}
+		})
 	}
 }

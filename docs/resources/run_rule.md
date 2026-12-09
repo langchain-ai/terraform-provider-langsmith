@@ -102,7 +102,7 @@ resource "langsmith_run_rule" "notify" {
 - `evaluators_json` (String) JSON-encoded list of inline LLM-as-judge evaluator definitions (each `{structured: {...}}`).
 - `extend_only` (Boolean) When true, the rule only extends existing runs (no evaluator execution).
 - `filter` (String) Run-filter expression.
-- `group_by` (String) Optional grouping. Only `thread_id` is currently supported.
+- `group_by` (String) Optional grouping: `thread_id` evaluates each thread once it goes idle; `trajectory_id` evaluates each trajectory with an evaluator that takes a trajectory (a code evaluator with `code_evaluator_input = "trajectory"`, or an LLM evaluator mapped to the trajectory). Trajectory rules need a session and don't support dataset sources, annotation queues, datasets, webhooks, extend-only, extended stats, few-shot examples or alignment queues. Changing to or from `trajectory_id` replaces the rule.
 - `include_extended_stats` (Boolean) Include extended run stats (feedback, tokens, cost) in the evaluator input.
 - `is_enabled` (Boolean) Whether the rule is currently active. Defaults to true.
 - `num_few_shot_examples` (Number) Number of few-shot examples drawn from the corrections dataset.
