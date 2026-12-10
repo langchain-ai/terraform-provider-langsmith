@@ -189,10 +189,11 @@ func TestAccAlertRuleCRUDLocal(t *testing.T) {
 	client := langsmith.NewClient(langsmith.WithProfile(profile))
 
 	sessionName := fmt.Sprintf("terraform-provider-alert-crud-%d", time.Now().UnixNano())
-	session, err := client.Sessions.New(ctx, langsmith.SessionNewParams{
+	session, err := client.Sessions.NewV2(ctx, langsmith.SessionNewV2Params{
+		Type:      langsmith.F(langsmith.SessionNewV2ParamsTypeProject),
 		Name:      langsmith.String(sessionName),
 		Upsert:    langsmith.Bool(false),
-		TraceTier: langsmith.F(langsmith.SessionNewParamsTraceTierLonglived),
+		TraceTier: langsmith.F(langsmith.SessionNewV2ParamsTraceTierLongLived),
 	})
 	if err != nil {
 		t.Fatalf("create test session: %v", err)

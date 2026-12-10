@@ -71,30 +71,62 @@ func (d *ProjectDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	}
 
 	name := data.Name.ValueString()
-	page, err := d.client.Sessions.List(ctx, langsmith.SessionListParams{
-		Name:  langsmith.String(name),
-		Limit: langsmith.Int(100),
-	})
-	if err != nil {
-		resp.Diagnostics.AddError("Unable to List LangSmith Projects", err.Error())
-		return
+	params := langsmith.SessionListV2Params{
+		Name:     langsmith.String(name),
+		PageSize: langsmith.Int(100),
+		Type: langsmith.F([]langsmith.SessionListV2ParamsType{
+			langsmith.SessionListV2ParamsTypeProject,
+			langsmith.SessionListV2ParamsTypeAgent,
+		}),
 	}
-
-	var matches []langsmith.TracerSession
-	for _, project := range page.Items {
-		if project.Name == name {
-			matches = append(matches, project)
+	found := false
+	addMatch := func(id, projectName, description string) bool {
+		if projectName != name {
+			return true
 		}
+		if found {
+			resp.Diagnostics.AddError("Multiple LangSmith Projects Found", fmt.Sprintf("Multiple tracing projects named %q were found; use session_id directly on alert resources.", name))
+			return false
+		}
+		found = true
+		data.ID = types.StringValue(id)
+		data.Description = nullableString(description)
+		return true
 	}
-	switch len(matches) {
-	case 0:
+	for {
+		page, err := d.client.Sessions.ListV2(ctx, params)
+		if !params.Cursor.Present && isLangSmithNotFound(err) {
+			legacyPage, err := d.client.Sessions.List(ctx, langsmith.SessionListParams{ //nolint:staticcheck // Older self-hosted servers only expose the v1 endpoint.
+				Name:  langsmith.String(name),
+				Limit: langsmith.Int(100),
+			})
+			if err != nil {
+				resp.Diagnostics.AddError("Unable to List LangSmith Projects", err.Error())
+				return
+			}
+			for _, project := range legacyPage.Items {
+				if !addMatch(project.ID, project.Name, project.Description) {
+					return
+				}
+			}
+			break
+		}
+		if err != nil {
+			resp.Diagnostics.AddError("Unable to List LangSmith Projects", err.Error())
+			return
+		}
+		for _, project := range page.Items {
+			if !addMatch(project.ID, project.Name, project.Description) {
+				return
+			}
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		params.Cursor = langsmith.String(page.NextCursor)
+	}
+	if !found {
 		resp.Diagnostics.AddError("LangSmith Project Not Found", fmt.Sprintf("No tracing project named %q was found.", name))
-		return
-	case 1:
-		data.ID = types.StringValue(matches[0].ID)
-		data.Description = nullableString(matches[0].Description)
-	default:
-		resp.Diagnostics.AddError("Multiple LangSmith Projects Found", fmt.Sprintf("Multiple tracing projects named %q were found; use session_id directly on alert resources.", name))
 		return
 	}
 
