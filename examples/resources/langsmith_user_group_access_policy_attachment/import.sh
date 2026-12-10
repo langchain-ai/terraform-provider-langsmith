@@ -1,0 +1,1 @@
+terraform import langsmith_user_group_access_policy_attachment.production_reader <user_group_id>/<access_policy_id>/<workspace_id>

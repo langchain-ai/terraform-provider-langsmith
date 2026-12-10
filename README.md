@@ -26,6 +26,9 @@ The provider currently includes:
 - `langsmith_tag`, a convenience resource that owns one tag key and one value.
 - `langsmith_access_policy`, which manages ABAC access policies.
 - `langsmith_access_policy_attachment`, which attaches an access policy to a workspace role.
+- `langsmith_user_group`, which manages organization-wide user groups and their optional IdP mapping.
+- `langsmith_user_group_workspace_grant`, which gives an organization-wide user group a role in a workspace.
+- `langsmith_user_group_access_policy_attachment`, which attaches an access policy directly to a user group.
 - `langsmith_gateway_policy`, which manages LLM Gateway policies.
 - `langsmith_model_price`, which manages custom model prices for a workspace or an organization.
 - `langsmith_service_key`, which manages organization service keys (org-wide or workspace-scoped).

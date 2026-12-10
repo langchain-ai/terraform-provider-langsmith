@@ -1,0 +1,1 @@
+terraform import langsmith_user_group_workspace_grant.support_production <user_group_id>/<workspace_id>
