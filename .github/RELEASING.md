@@ -90,32 +90,36 @@ as described below.
 
 ## Development candidates
 
-Stable releases use the release PR rather than manually pushed tags.
+Stable releases use only the release PR. A manually pushed `vX.Y.Z` tag does
+not publish a release and leaves Release Please's manifest behind.
 For a development candidate, use a SemVer prerelease tag such as
 `v0.0.14-rc.1` on the tested feature-branch commit. Confirm the five CI jobs
 listed above passed for that commit before tagging. GoReleaser marks these
 releases as prereleases; stable releases continue to come from `main`.
 Consumers must pin the exact prerelease version in `required_providers`.
 
-Set `version` to the next SemVer tag, then create and push an annotated tag:
+Set `version` to the next SemVer prerelease tag, then create and push an
+annotated tag:
 
 ```bash
-version=vX.Y.Z
+version=vX.Y.Z-rc.N
 git tag -a "$version" -m "$version"
 git push origin "$version"
 ```
 
-The tag starts `.github/workflows/release.yml`. The workflow imports the GPG
+A prerelease tag starts `.github/workflows/release.yml`. The workflow imports the GPG
 key, runs `goreleaser release --clean`, and creates a non-draft GitHub Release.
 It normally takes about six minutes.
 
-Find and watch the run for the released commit:
+Find and watch the run for the released commit. For a stable release, this is
+the release PR's merge commit:
 
 ```bash
+release_sha=$(git rev-list -n 1 "$version")
 gh run list \
   --workflow release.yml \
   --event push \
-  --commit "$main_sha" \
+  --commit "$release_sha" \
   --json databaseId,status,conclusion,url
 
 gh run watch RUN_ID --exit-status
