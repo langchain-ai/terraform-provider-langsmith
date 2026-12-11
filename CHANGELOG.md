@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.23](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.22...v0.0.23) (2026-12-11)
+
+
+### Features
+
+* **authz:** switch checks to the renamed permissions [resolves ENT-2053] ([c951c39](https://github.com/langchain-ai/terraform-provider-langsmith/commit/c951c3930dfb609ca6eddf0baa985695566c3c44))
+* **terraform:** add sandbox settings to langsmith_evaluator code evaluators ([69987aa](https://github.com/langchain-ai/terraform-provider-langsmith/commit/69987aa2f7a776ace05674235ce5d5386dc63889))
+* **terraform:** link whole servers in managed tool kits ([f4ac4ae](https://github.com/langchain-ai/terraform-provider-langsmith/commit/f4ac4ae5136701bc8c973b80fbc8a9deae997f7f))
+* **terraform:** manage LangSmith user groups and access ([acbfa45](https://github.com/langchain-ai/terraform-provider-langsmith/commit/acbfa4584af6ee139b9136ab653a57039a6b3823))
+* **terraform:** plan langsmith roots without reading secrets ([396237b](https://github.com/langchain-ai/terraform-provider-langsmith/commit/396237beeaa290f607b64391642e85d5bb19f5a9))
+* **terraform:** send each deployment env var's type (LSD-1956) ([28f3938](https://github.com/langchain-ai/terraform-provider-langsmith/commit/28f3938383b1781709c053d67a628022b70df2c8))
+* **terraform:** support group_by = "trajectory_id" on langsmith_run_rule ([e10e5c4](https://github.com/langchain-ai/terraform-provider-langsmith/commit/e10e5c40385b2bf71f04612ac2cae8fa7eef948f))
+
 ## [0.0.21](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.20...v0.0.21) (2026-11-23)
 
 
