@@ -57,7 +57,7 @@ func TestDeploymentEnvironmentHashCombinesMaps(t *testing.T) {
 func TestDeploymentEnvironmentPayload(t *testing.T) {
 	model := testDeploymentModel()
 	model.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{"LOG_LEVEL": types.StringValue("info")})
-	want := []map[string]string{{"name": "API_KEY", "value": "secret", "type": "secret"}, {"name": "LOG_LEVEL", "value": "info", "type": "plain"}}
+	want := []map[string]any{{"name": "API_KEY", "value": "secret", "type": "secret"}, {"name": "LOG_LEVEL", "value": "info", "type": "plain"}}
 	for _, payload := range []map[string]any{createPayload(model), revisionPayload(model)} {
 		if !reflect.DeepEqual(payload["secrets"], want) {
 			t.Fatal("deployment payload did not send the complete environment in API order")
@@ -464,5 +464,46 @@ func TestDeploymentEnvironmentRefreshKeepsAValueTypedSecretOutOfState(t *testing
 	}
 	if model.SecretsHash.Equal(hash) {
 		t.Fatal("the changed remote values must change the digest so a revision restores them")
+	}
+}
+
+func TestDeploymentReadRefreshesBuildVariablesOnlyWhenManaged(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.URL.Path, "/revisions/") {
+			_ = json.NewEncoder(w).Encode(deploymentResourceRevisionAPI{ID: testRevisionID, Status: "DEPLOYED"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": testDeploymentID, "name": "orders", "source": "external_docker",
+			"latest_revision_id": testRevisionID,
+			"secrets": []map[string]any{
+				{"name": "LOG_LEVEL", "value": "info", "type": "plain", "build": false},
+				{"name": "NPM_TOKEN", "value": "***", "type": "secret", "build": true},
+				// Kept by the platform on every revision; Terraform never sends it.
+				{"name": "MDA_INGRESS_SECRET", "value": "***", "type": "secret", "build": true},
+			},
+		})
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name  string
+		prior types.Set
+		want  types.Set
+	}{
+		{"managed", buildSet("LOG_LEVEL", "NPM_TOKEN"), buildSet("NPM_TOKEN")},
+		{"unmanaged or imported", types.SetNull(types.StringType), types.SetNull(types.StringType)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := testDeploymentModel()
+			previous.BuildVariables = tc.prior
+			model, err := testDeploymentResource(server).read(context.Background(), testDeploymentID, previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !model.BuildVariables.Equal(tc.want) {
+				t.Fatalf("got %v, want %v", model.BuildVariables, tc.want)
+			}
+		})
 	}
 }

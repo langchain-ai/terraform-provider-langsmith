@@ -131,7 +131,7 @@ func TestSecretsPayloadTypesEachValueByItsAttribute(t *testing.T) {
 		"SHARED":    types.StringValue("secret"),
 	})
 
-	got := secretsPayload(public, secret)
+	got := secretsPayload(public, secret, types.SetNull(types.StringType))
 
 	// Every entry says which it is, so public values are shown; a name in both
 	// attributes stays secret.
@@ -259,7 +259,162 @@ func TestDeploymentSecretsVersionApply(t *testing.T) {
 	if err := setDeploymentSecrets(&plan, config); err != nil || plan.SecretsHash.IsUnknown() {
 		t.Fatal("supplied values did not resolve the digest at apply")
 	}
-	if got := mustAs[[]map[string]string](t, revisionPayload(plan)["secrets"]); len(got) != 2 {
+	if got := mustAs[[]map[string]any](t, revisionPayload(plan)["secrets"]); len(got) != 2 {
 		t.Fatalf("revision environment = %v, want the public and secret entries", got)
+	}
+}
+
+func buildSet(names ...string) types.Set {
+	values := make([]attr.Value, 0, len(names))
+	for _, name := range names {
+		values = append(values, types.StringValue(name))
+	}
+	return types.SetValueMust(types.StringType, values)
+}
+
+func TestSecretsPayloadMarksBuildVariablesOnlyWhenManaged(t *testing.T) {
+	public := types.MapValueMust(types.StringType, map[string]attr.Value{"LOG_LEVEL": types.StringValue("info")})
+	secret := types.MapValueMust(types.StringType, map[string]attr.Value{"NPM_TOKEN": types.StringValue("token")})
+
+	for _, entry := range secretsPayload(public, secret, types.SetNull(types.StringType)) {
+		if _, ok := entry["build"]; ok {
+			t.Fatalf("unmanaged build_variables must leave build unset: %v", entry)
+		}
+	}
+	got := map[string]any{}
+	for _, entry := range secretsPayload(public, secret, buildSet("NPM_TOKEN")) {
+		got[mustAs[string](t, entry["name"])] = entry["build"]
+	}
+	if got["NPM_TOKEN"] != true || got["LOG_LEVEL"] != false {
+		t.Fatalf("listed names must be build variables and the rest runtime: %v", got)
+	}
+	for _, entry := range secretsPayload(public, secret, buildSet()) {
+		if entry["build"] != false {
+			t.Fatalf("an empty set must mark every variable runtime: %v", entry)
+		}
+	}
+}
+
+func TestDeploymentBuildVariablesPlan(t *testing.T) {
+	ctx := context.Background()
+	r := &DeploymentResource{}
+	base := testDeploymentModel()
+	base.SourceConfig.ResourceSpec.Annotations = types.MapNull(types.StringType)
+	base.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{"LOG_LEVEL": types.StringValue("info")})
+	base.SecretsHash, _ = deploymentSecretsHash(base.EnvironmentVariables, base.Secrets)
+	base.LatestRevisionID = types.StringValue(testRevisionID)
+	for _, tc := range []struct {
+		name     string
+		state    types.Set
+		config   types.Set
+		invalid  bool
+		revision bool
+	}{
+		{"unmanaged", types.SetNull(types.StringType), types.SetNull(types.StringType), false, false},
+		{"unchanged", buildSet("API_KEY"), buildSet("API_KEY"), false, false},
+		{"added", types.SetNull(types.StringType), buildSet("API_KEY"), false, true},
+		{"changed", buildSet("API_KEY"), buildSet("API_KEY", "LOG_LEVEL"), false, true},
+		{"emptied", buildSet("API_KEY"), buildSet(), false, true},
+		{"removed from config", buildSet("API_KEY"), types.SetNull(types.StringType), false, false},
+		{"unknown name", types.SetNull(types.StringType), buildSet("MISSING"), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, config := base, base
+			state.BuildVariables, config.BuildVariables = tc.state, tc.config
+			response := modifyDeploymentPlan(t, r, state, config)
+			if response.Diagnostics.HasError() != tc.invalid {
+				t.Fatalf("plan error: %v, want error %t", response.Diagnostics, tc.invalid)
+			}
+			if tc.invalid {
+				return
+			}
+			var revision types.String
+			if diags := response.Plan.GetAttribute(ctx, path.Root("latest_revision_id"), &revision); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if revision.IsUnknown() != tc.revision {
+				t.Fatalf("plan shows a revision: %t, want %t", revision.IsUnknown(), tc.revision)
+			}
+			if revisionChanged(state, config) != tc.revision {
+				t.Fatalf("apply creates a revision: %t, want %t", !tc.revision, tc.revision)
+			}
+		})
+	}
+}
+
+func TestDeploymentBuildVariablesValidation(t *testing.T) {
+	public := types.MapValueMust(types.StringType, map[string]attr.Value{"LOG_LEVEL": types.StringValue("info")})
+	secret := types.MapValueMust(types.StringType, map[string]attr.Value{"NPM_TOKEN": types.StringValue("token")})
+	none := types.MapNull(types.StringType)
+	for _, tc := range []struct {
+		name     string
+		build    types.Set
+		public   types.Map
+		secret   types.Map
+		withheld bool
+		invalid  bool
+	}{
+		{"names from both maps", buildSet("LOG_LEVEL", "NPM_TOKEN"), public, secret, false, false},
+		{"undeclared name", buildSet("LOG_LEVEL", "OTHER"), public, secret, false, true},
+		{"no environment managed", buildSet(), none, none, false, true},
+		{"withheld secrets", buildSet("NPM_TOKEN"), public, none, true, false},
+		{"unknown secrets", buildSet("NPM_TOKEN"), public, types.MapUnknown(types.StringType), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateBuildVariables(tc.build, tc.public, tc.secret, tc.withheld); (err != nil) != tc.invalid {
+				t.Fatalf("got %v, want error %t", err, tc.invalid)
+			}
+		})
+	}
+}
+
+func TestDeploymentBuildVariablesValidatedAtApply(t *testing.T) {
+	// The plan could not check names against write-only secrets; apply must,
+	// before any request.
+	config := testDeploymentModel()
+	config.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{"LOG_LEVEL": types.StringValue("info")})
+	config.Secrets = types.MapValueMust(types.StringType, map[string]attr.Value{"NPM_TOKEN": types.StringValue("token")})
+	for _, tc := range []struct {
+		name    string
+		build   types.Set
+		invalid bool
+	}{
+		{"declared", buildSet("NPM_TOKEN"), false},
+		{"typo", buildSet("NPM_TOKN"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := config
+			plan.BuildVariables = tc.build
+			plan.SecretsHash = types.StringUnknown()
+			if err := setDeploymentSecrets(&plan, config); (err != nil) != tc.invalid {
+				t.Fatalf("got %v, want error %t", err, tc.invalid)
+			}
+		})
+	}
+}
+
+func TestDeploymentBuildVariablesOnEmptyEnvironment(t *testing.T) {
+	ctx := context.Background()
+	r := &DeploymentResource{}
+	state := testDeploymentModel()
+	state.SourceConfig.ResourceSpec.Annotations = types.MapNull(types.StringType)
+	state.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{})
+	state.Secrets = types.MapNull(types.StringType)
+	state.SecretsHash, _ = deploymentSecretsHash(state.EnvironmentVariables, state.Secrets)
+	state.LatestRevisionID = types.StringValue(testRevisionID)
+	state.BuildVariables = types.SetNull(types.StringType)
+	config := state
+	config.BuildVariables = buildSet()
+
+	response := modifyDeploymentPlan(t, r, state, config)
+	if response.Diagnostics.HasError() {
+		t.Fatal(response.Diagnostics)
+	}
+	var revision types.String
+	if diags := response.Plan.GetAttribute(ctx, path.Root("latest_revision_id"), &revision); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if revision.IsUnknown() || revisionChanged(state, config) {
+		t.Fatal("an empty build set on an empty environment asked for a revision the API would reject")
 	}
 }

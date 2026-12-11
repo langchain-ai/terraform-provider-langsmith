@@ -51,6 +51,7 @@ type deploymentResourceModel struct {
 	SecretsVersion       types.String                     `tfsdk:"secrets_version"`
 	SecretsWOVersion     types.Int64                      `tfsdk:"secrets_wo_version"`
 	SecretsHash          types.String                     `tfsdk:"secrets_hash"`
+	BuildVariables       types.Set                        `tfsdk:"build_variables"`
 	SecretReferences     []deploymentSecretReferenceModel `tfsdk:"secret_references"`
 	WorkspaceID          types.String                     `tfsdk:"workspace_id"`
 	CreatedAt            types.String                     `tfsdk:"created_at"`
@@ -230,6 +231,11 @@ func (r *DeploymentResource) Schema(ctx context.Context, req resource.SchemaRequ
 				Sensitive:           true,
 				MarkdownDescription: "SHA-256 digest of the combined `environment_variables` and `secrets` maps, encoded as JSON with sorted keys. Used to compare configured values with values returned by the v2 API during refresh. Secret values remain write-only; ordinary environment values are also stored in state. Remote environment drift is detectable only after the first revision exists and when the API returns unmasked values. When the API masks any value, refresh keeps the previous digest, and masked `environment_variables` keep their previous values; drift in masked values is not detected. A declared value the API still returns is compared with configuration, and a difference, or a declared key the API no longer returns, creates a revision. While values are masked, secrets and undeclared keys added or removed outside Terraform are not detected. A configured value of `***` is rejected, because the API reserves it for masked reads. A deterministic digest can still permit guesses if the entire map is predictable; protect access to state.",
 			},
+			"build_variables": schema.SetAttribute{
+				Optional:            true,
+				ElementType:         types.StringType,
+				MarkdownDescription: "Names of variables from `environment_variables` or `secrets` that are passed to the image build as well as set at runtime. When set, every other variable in the two maps is runtime-only, and changing the set creates a revision. Every name must be a key of one of the maps. When omitted, the provider sends no build setting and existing variables keep their stored setting. Refresh updates this set from the API only while it is configured, and only for names already in the set or in `environment_variables`, so variables the platform keeps on a revision are not added; import leaves it unset. A secret made a build variable outside Terraform is not detected unless it is already in the set, because `secrets` is write-only and its names are not kept in state.",
+			},
 			"secret_references": schema.ListNestedAttribute{
 				Optional:            true,
 				MarkdownDescription: "References to existing Kubernetes Secrets to expose as environment variables. Only applicable to the `external_docker` source. Set this to `[]` to remove all references; removing the argument entirely leaves the previous revision's references in place.",
@@ -280,6 +286,7 @@ func (r *DeploymentResource) UpgradeState(ctx context.Context) map[int64]resourc
 	delete(prior.Attributes, "workspace_id")
 	delete(prior.Attributes, "agent")
 	delete(prior.Attributes, "secrets_wo_version")
+	delete(prior.Attributes, "build_variables")
 	prior.Attributes["tenant_id"] = schema.StringAttribute{Computed: true}
 	return map[int64]resource.StateUpgrader{0: {
 		PriorSchema: &prior,
@@ -293,7 +300,7 @@ func (r *DeploymentResource) UpgradeState(ctx context.Context) map[int64]resourc
 				ID: old.ID, Name: old.Name, Agent: types.ObjectNull(deploymentAgentTypes), Source: old.Source, DisplayName: old.DisplayName,
 				SourceConfig: old.SourceConfig, SourceRevisionConfig: old.SourceRevisionConfig,
 				EnvironmentVariables: old.EnvironmentVariables, Secrets: old.Secrets, SecretsVersion: old.SecretsVersion,
-				SecretsHash: old.SecretsHash, SecretReferences: old.SecretReferences, WorkspaceID: old.TenantID,
+				SecretsHash: old.SecretsHash, BuildVariables: types.SetNull(types.StringType), SecretReferences: old.SecretReferences, WorkspaceID: old.TenantID,
 				CreatedAt: old.CreatedAt, UpdatedAt: old.UpdatedAt, Status: old.Status,
 				LatestRevisionID: old.LatestRevisionID, ActiveRevisionID: old.ActiveRevisionID, LatestRevisionStatus: old.LatestRevisionStatus,
 			}
@@ -652,6 +659,9 @@ func (r *DeploymentResource) read(ctx context.Context, id string, previous deplo
 			}
 			model.EnvironmentVariables = types.MapValueMust(types.StringType, public)
 		}
+		if build, ok := deploymentAPIBuildVariables(result.Secrets, previous); ok && !previous.BuildVariables.IsNull() && !previous.BuildVariables.IsUnknown() {
+			model.BuildVariables = build
+		}
 	}
 	return model, nil
 }
@@ -672,7 +682,7 @@ func (r *DeploymentResource) update(ctx context.Context, state, plan deploymentR
 	var payload map[string]any
 	var revision deploymentResourceRevisionAPI
 	if needsRevision {
-		if !plan.withholdEnvironment && (!plan.Secrets.IsNull() || !plan.EnvironmentVariables.IsNull()) && len(secretsPayload(plan.EnvironmentVariables, plan.Secrets)) == 0 {
+		if !plan.withholdEnvironment && (!plan.Secrets.IsNull() || !plan.EnvironmentVariables.IsNull()) && len(secretsPayload(plan.EnvironmentVariables, plan.Secrets, plan.BuildVariables)) == 0 {
 			return state, errors.New("the v2 deployment API does not clear secrets when given an empty combined map; omit both environment_variables and secrets to preserve existing values, or supply a non-empty combined map; clearing the entire environment requires an API fix")
 		}
 		var err error
@@ -810,6 +820,7 @@ func (r *DeploymentResource) applied(ctx context.Context, id string, state, plan
 		model.SecretsWOVersion = plan.SecretsWOVersion
 		model.SecretsHash = plan.SecretsHash
 		model.EnvironmentVariables = plan.EnvironmentVariables
+		model.BuildVariables = plan.BuildVariables
 		model.SecretReferences = plan.SecretReferences
 		model.SourceRevisionConfig = plan.SourceRevisionConfig
 		if model.SourceConfig != nil && plan.SourceConfig != nil {
@@ -913,7 +924,7 @@ func createPayload(m deploymentResourceModel) map[string]any {
 		"source":                 m.Source.ValueString(),
 		"source_config":          sourceConfig,
 		"source_revision_config": sourceRevisionPayload(m.SourceRevisionConfig),
-		"secrets":                secretsPayload(m.EnvironmentVariables, m.Secrets),
+		"secrets":                secretsPayload(m.EnvironmentVariables, m.Secrets, m.BuildVariables),
 	}
 	if !m.Agent.IsNull() && !m.Agent.IsUnknown() {
 		p["agent"] = deploymentAgentFromObject(m.Agent)
@@ -1011,7 +1022,8 @@ func changedValue(state, plan types.String) bool {
 
 func revisionChanged(state, plan deploymentResourceModel) bool {
 	if changedValue(state.SecretsVersion, plan.SecretsVersion) || changedValue(state.SecretsHash, plan.SecretsHash) ||
-		publicEnvironmentChanged(state.EnvironmentVariables, plan.EnvironmentVariables, plan.Secrets, state.SecretsHash) {
+		publicEnvironmentChanged(state.EnvironmentVariables, plan.EnvironmentVariables, plan.Secrets, state.SecretsHash) ||
+		buildVariablesChanged(state.BuildVariables, plan.BuildVariables, plan.EnvironmentVariables, plan.Secrets, plan.withholdEnvironment) {
 		return true
 	}
 	if !reflect.DeepEqual(state.SourceRevisionConfig, plan.SourceRevisionConfig) {
@@ -1045,7 +1057,7 @@ func revisionPayload(m deploymentResourceModel) map[string]any {
 	// carries the previous revision's values over; an empty update is rejected.
 	// A withheld environment is omitted the same way.
 	if !m.withholdEnvironment && (!m.Secrets.IsNull() || !m.EnvironmentVariables.IsNull()) && !m.Secrets.IsUnknown() && !m.EnvironmentVariables.IsUnknown() {
-		p["secrets"] = secretsPayload(m.EnvironmentVariables, m.Secrets)
+		p["secrets"] = secretsPayload(m.EnvironmentVariables, m.Secrets, m.BuildVariables)
 	}
 	if m.SecretReferences != nil {
 		p["secret_references"] = secretReferencesPayload(m.SecretReferences)
@@ -1104,7 +1116,7 @@ func resourceSpecPayload(s *deploymentResourceSpecModel) map[string]any {
 
 // secretsPayload sends every variable with its type, so `environment_variables`
 // are shown and `secrets` stay hidden. A name in both attributes stays secret.
-func secretsPayload(environmentVariables, secrets types.Map) []map[string]string {
+func secretsPayload(environmentVariables, secrets types.Map, build types.Set) []map[string]any {
 	values := map[string]string{}
 	kinds := map[string]string{}
 	for key, value := range stringMap(environmentVariables) {
@@ -1120,9 +1132,23 @@ func secretsPayload(environmentVariables, secrets types.Map) []map[string]string
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := make([]map[string]string, 0, len(keys))
+	// A null set sends no build field, so the API keeps each stored setting.
+	var buildNames map[string]bool
+	if !build.IsNull() && !build.IsUnknown() {
+		buildNames = map[string]bool{}
+		for _, name := range build.Elements() {
+			if text, ok := name.(types.String); ok {
+				buildNames[text.ValueString()] = true
+			}
+		}
+	}
+	out := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, map[string]string{"name": k, "value": values[k], "type": kinds[k]})
+		entry := map[string]any{"name": k, "value": values[k], "type": kinds[k]}
+		if buildNames != nil {
+			entry["build"] = buildNames[k]
+		}
+		out = append(out, entry)
 	}
 	return out
 }
