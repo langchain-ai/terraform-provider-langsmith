@@ -62,7 +62,7 @@ credentialed live acceptance tests by default.
      `make testacc`, and build
    - `test (macos-latest)`: vet, unit tests, and build
    - `test (windows-latest)`: vet, unit tests, and build
-   - `lint`: golangci-lint v2.12.2
+   - `lint`: golangci-lint v2.16.0
    - `generate`: `make generate` using tfplugindocs v0.25.0, followed by a
      Git diff check
 
