@@ -213,7 +213,7 @@ func TestDeploymentPayloads(t *testing.T) {
 			"name":"orders","source":"external_docker",
 			"source_config":{"custom_url":"orders.example.com","listener_id":"listener","listener_config":{"k8s_namespace":"agents"},"resource_spec":{"min_scale":1,"max_scale":3,"cpu":0.5,"memory_mb":1024,"labels":{"team":"agents"}}},
 			"source_revision_config":{"image_uri":"registry.example.com/orders:v1"},
-			"secrets":[{"name":"API_KEY","value":"secret"}],
+			"secrets":[{"name":"API_KEY","value":"secret","type":"secret"}],
 			"secret_references":[{"name":"DATABASE_URL","secret_name":"orders","secret_key":"url"}]
 		}`},
 		{"patch", mutablePayload(state, plan), `{
@@ -222,7 +222,7 @@ func TestDeploymentPayloads(t *testing.T) {
 		{"revision", revisionPayload(plan), `{
 			"source_config":{"resource_spec":{"min_scale":1,"max_scale":3,"cpu":0.5,"memory_mb":1024,"labels":{"team":"agents"}}},
 			"source_revision_config":{"image_uri":"registry.example.com/orders:v2"},
-			"secrets":[{"name":"API_KEY","value":"secret"}],
+			"secrets":[{"name":"API_KEY","value":"secret","type":"secret"}],
 			"secret_references":[{"name":"DATABASE_URL","secret_name":"orders","secret_key":"url"}]
 		}`},
 	} {

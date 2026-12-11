@@ -57,7 +57,7 @@ func TestDeploymentEnvironmentHashCombinesMaps(t *testing.T) {
 func TestDeploymentEnvironmentPayload(t *testing.T) {
 	model := testDeploymentModel()
 	model.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{"LOG_LEVEL": types.StringValue("info")})
-	want := []map[string]string{{"name": "API_KEY", "value": "secret"}, {"name": "LOG_LEVEL", "value": "info"}}
+	want := []map[string]string{{"name": "API_KEY", "value": "secret", "type": "secret"}, {"name": "LOG_LEVEL", "value": "info", "type": "plain"}}
 	for _, payload := range []map[string]any{createPayload(model), revisionPayload(model)} {
 		if !reflect.DeepEqual(payload["secrets"], want) {
 			t.Fatal("deployment payload did not send the complete environment in API order")
@@ -84,7 +84,7 @@ func TestDeploymentEnvironmentReadOnlyRefreshesDeclaredPublicKeys(t *testing.T) 
 			"id": testDeploymentID, "name": "orders", "source": "external_docker",
 			"latest_revision_id": testRevisionID,
 			"secrets": []map[string]string{
-				{"name": "LOG_LEVEL", "value": "debug"},
+				{"name": "LOG_LEVEL", "value": "debug", "type": "plain"},
 				{"name": "API_TOKEN", "value": offlineSecretOne},
 			},
 		})
@@ -127,12 +127,12 @@ func TestDeploymentEnvironmentMaskedRefreshKeepsPreviousValues(t *testing.T) {
 	}{
 		{"masked values", []map[string]string{
 			{"name": "LOG_LEVEL", "value": "***"},
-			{"name": "MODE", "value": "fast"},
+			{"name": "MODE", "value": "fast", "type": "plain"},
 			{"name": "API_TOKEN", "value": "***"},
 		}, true, map[string]string{"LOG_LEVEL": "info", "MODE": "fast"}},
 		{"values that only look masked", []map[string]string{
-			{"name": "LOG_LEVEL", "value": "****"},
-			{"name": "MODE", "value": " *** "},
+			{"name": "LOG_LEVEL", "value": "****", "type": "plain"},
+			{"name": "MODE", "value": " *** ", "type": "plain"},
 			{"name": "API_TOKEN", "value": offlineSecretOne},
 			{"name": "OPENAI_API_KEY", "value": "*******"},
 		}, false, map[string]string{"LOG_LEVEL": "****", "MODE": " *** "}},
@@ -175,7 +175,7 @@ func TestDeploymentEnvironmentMaskedRefreshKeepsPreviousValues(t *testing.T) {
 // must itself plan and create the revision that restores it.
 func TestDeploymentEnvironmentMaskedDriftCreatesRevision(t *testing.T) {
 	configured := []map[string]string{
-		{"name": "DISTRIBUTED_RUNTIME_ENABLED", "value": "true"},
+		{"name": "DISTRIBUTED_RUNTIME_ENABLED", "value": "true", "type": "plain"},
 		{"name": "LOG_LEVEL", "value": "***"},
 		{"name": "API_KEY", "value": "***"},
 	}
@@ -184,12 +184,12 @@ func TestDeploymentEnvironmentMaskedDriftCreatesRevision(t *testing.T) {
 		drifted []map[string]string // the API environment after a change outside Terraform
 	}{
 		{"readable value changed", []map[string]string{
-			{"name": "DISTRIBUTED_RUNTIME_ENABLED", "value": "false"},
+			{"name": "DISTRIBUTED_RUNTIME_ENABLED", "value": "false", "type": "plain"},
 			{"name": "LOG_LEVEL", "value": "***"},
 			{"name": "API_KEY", "value": "***"},
 		}},
 		{"public key deleted", []map[string]string{
-			{"name": "DISTRIBUTED_RUNTIME_ENABLED", "value": "true"},
+			{"name": "DISTRIBUTED_RUNTIME_ENABLED", "value": "true", "type": "plain"},
 			{"name": "API_KEY", "value": "***"},
 		}},
 	} {
@@ -348,5 +348,121 @@ func TestDeploymentEnvironmentSavedPlanBinding(t *testing.T) {
 	plan.EnvironmentVariables = types.MapUnknown(types.StringType)
 	if err := setDeploymentSecrets(&plan, config); err == nil {
 		t.Fatal("unknown public environment was accepted at apply")
+	}
+}
+
+// The digest covers names and values, not which map a key is in. The API
+// stores each value's type with the revision, so moving a key still needs one.
+func TestDeploymentEnvironmentMovingAKeyBetweenMapsCreatesRevision(t *testing.T) {
+	ctx := context.Background()
+	values := func(names ...string) types.Map {
+		if names == nil {
+			return types.MapNull(types.StringType)
+		}
+		elements := make(map[string]attr.Value)
+		for _, name := range names {
+			elements[name] = types.StringValue(name + "-value")
+		}
+		return types.MapValueMust(types.StringType, elements)
+	}
+	for name, tc := range map[string]struct {
+		statePublic, stateSecrets, planPublic, planSecrets types.Map
+		revision                                           bool
+	}{
+		"public to secret": {
+			values("LOG_LEVEL", "REGION"), values(), values("REGION"), values("LOG_LEVEL"), true,
+		},
+		"every public key to secret": {
+			values("LOG_LEVEL"), values(), values(), values("LOG_LEVEL"), true,
+		},
+		"secret to public": {
+			values("REGION"), values("LOG_LEVEL"), values("REGION", "LOG_LEVEL"), values(), true,
+		},
+		"unchanged": {
+			values("LOG_LEVEL"), values("KEY"), values("LOG_LEVEL"), values("KEY"), false,
+		},
+		"no longer managed": {
+			values("LOG_LEVEL"), values(), values(), values(), false,
+		},
+		// State from an apply that moved every key to secrets has no public map.
+		"the last key back to public": {
+			values(), values("LOG_LEVEL"), values("LOG_LEVEL"), values(), true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.NotFoundHandler())
+			defer server.Close()
+			r := testDeploymentResource(server)
+			state := testDeploymentModel()
+			state.SourceConfig.ResourceSpec.Annotations = types.MapNull(types.StringType)
+			state.EnvironmentVariables = tc.statePublic
+			hash, err := deploymentSecretsHash(tc.statePublic, tc.stateSecrets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.SecretsHash = hash
+			config := state
+			config.EnvironmentVariables = tc.planPublic
+			config.Secrets = tc.planSecrets
+
+			response := modifyDeploymentPlan(t, r, state, config)
+			if response.Diagnostics.HasError() {
+				t.Fatal(response.Diagnostics)
+			}
+			var revision types.String
+			if diags := response.Plan.GetAttribute(ctx, path.Root("latest_revision_id"), &revision); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if revision.IsUnknown() != tc.revision {
+				t.Fatalf("plan shows a revision: %t, want %t", revision.IsUnknown(), tc.revision)
+			}
+			if diags := response.Plan.GetAttribute(ctx, path.Root("secrets_hash"), &config.SecretsHash); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if revisionChanged(state, config) != tc.revision {
+				t.Fatalf("apply creates a revision: %t, want %t", !tc.revision, tc.revision)
+			}
+		})
+	}
+}
+
+// A value someone else marked secret must not land in ordinary state, even for
+// a key the configuration declares public; the changed digest restores it.
+func TestDeploymentEnvironmentRefreshKeepsAValueTypedSecretOutOfState(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.URL.Path, "/revisions/") {
+			_ = json.NewEncoder(w).Encode(deploymentResourceRevisionAPI{ID: testRevisionID, Status: "DEPLOYED"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": testDeploymentID, "name": "orders", "source": "external_docker",
+			"latest_revision_id": testRevisionID,
+			"secrets": []map[string]string{
+				{"name": "LOG_LEVEL", "value": "debug", "type": "plain"},
+				{"name": "REGION", "value": offlineSecretOne, "type": "secret"},
+			},
+		})
+	}))
+	defer server.Close()
+	previous := testDeploymentModel()
+	previous.EnvironmentVariables = types.MapValueMust(types.StringType, map[string]attr.Value{
+		"LOG_LEVEL": types.StringValue("info"), "REGION": types.StringValue("us"),
+	})
+	hash, err := deploymentSecretsHash(previous.EnvironmentVariables, types.MapNull(types.StringType))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous.SecretsHash = hash
+
+	model, err := testDeploymentResource(server).read(context.Background(), testDeploymentID, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stringMap(model.EnvironmentVariables); !reflect.DeepEqual(got, map[string]string{"LOG_LEVEL": "debug", "REGION": "us"}) {
+		t.Fatalf("public state = %v, want the secret-typed REGION kept at its prior value", got)
+	}
+	if model.SecretsHash.Equal(hash) {
+		t.Fatal("the changed remote values must change the digest so a revision restores them")
 	}
 }

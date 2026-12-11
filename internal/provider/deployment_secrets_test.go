@@ -121,6 +121,37 @@ func TestDeploymentSecretsRejectChangesAfterPlanning(t *testing.T) {
 	}
 }
 
+func TestSecretsPayloadTypesEachValueByItsAttribute(t *testing.T) {
+	public := types.MapValueMust(types.StringType, map[string]attr.Value{
+		"LOG_LEVEL": types.StringValue("info"),
+		"SHARED":    types.StringValue("public"),
+	})
+	secret := types.MapValueMust(types.StringType, map[string]attr.Value{
+		"API_TOKEN": types.StringValue("token"),
+		"SHARED":    types.StringValue("secret"),
+	})
+
+	got := secretsPayload(public, secret)
+
+	// Every entry says which it is, so public values are shown; a name in both
+	// attributes stays secret.
+	want := []map[string]string{
+		{"name": "API_TOKEN", "value": "token", "type": "secret"},
+		{"name": "LOG_LEVEL", "value": "info", "type": "plain"},
+		{"name": "SHARED", "value": "secret", "type": "secret"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		for key, value := range want[i] {
+			if got[i][key] != value {
+				t.Fatalf("entry %d: got %v, want %v", i, got[i], want[i])
+			}
+		}
+	}
+}
+
 // With secrets_wo_version set, a plan made without the secret values follows the
 // version and the public environment; configured values are still compared.
 func TestDeploymentSecretsVersionPlan(t *testing.T) {

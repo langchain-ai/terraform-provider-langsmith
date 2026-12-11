@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -16,6 +17,8 @@ import (
 type deploymentSecretAPI struct {
 	Name  string  `json:"name"`
 	Value *string `json:"value"`
+	// Type is "plain" or "secret"; anything but "plain" is read as secret.
+	Type string `json:"type,omitempty"`
 }
 
 // maskedSecretValue stands in for a stored value the caller can't read. Reads
@@ -39,13 +42,33 @@ func deploymentAPISecretsMasked(secrets []deploymentSecretAPI) bool {
 // holds with a different value. A masked read keeps the previous digest, so a
 // value the API still returns can drift, or a key can be deleted, while the
 // digest matches.
-func publicEnvironmentChanged(state, plan types.Map) bool {
-	if state.IsNull() || state.IsUnknown() || plan.IsNull() || plan.IsUnknown() {
+//
+// It also reports a key state holds as public that the plan no longer declares
+// public. The digest covers names and values only, so moving a key between
+// the maps with the same value keeps it, but the API must store the new type.
+// A null public map in the plan is empty when secrets are still managed, and
+// a null one in state is empty once state holds a digest (stateDigest): every
+// value was in secrets, or the deployment was imported with its values typed
+// on the server.
+func publicEnvironmentChanged(state, plan, secrets types.Map, stateDigest types.String) bool {
+	if state.IsNull() && !stateDigest.IsNull() && !stateDigest.IsUnknown() {
+		state = types.MapValueMust(types.StringType, map[string]attr.Value{})
+	}
+	if state.IsNull() || state.IsUnknown() || plan.IsUnknown() || secrets.IsUnknown() {
+		return false
+	}
+	if plan.IsNull() && secrets.IsNull() {
 		return false
 	}
 	current := state.Elements()
-	for name, planned := range plan.Elements() {
-		if prior, ok := current[name]; !planned.IsUnknown() && (!ok || !prior.Equal(planned)) {
+	planned := plan.Elements()
+	for name, value := range planned {
+		if prior, ok := current[name]; !value.IsUnknown() && (!ok || !prior.Equal(value)) {
+			return true
+		}
+	}
+	for name := range current {
+		if _, ok := planned[name]; !ok {
 			return true
 		}
 	}
@@ -99,7 +122,7 @@ func (r *DeploymentResource) ModifyPlan(ctx context.Context, req resource.Modify
 		}
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("secrets_hash"), hash)...)
-	if managed && (!hash.Equal(previous) || publicEnvironmentChanged(priorEnvironment, environment)) {
+	if managed && (!hash.Equal(previous) || publicEnvironmentChanged(priorEnvironment, environment, secrets, previous)) {
 		// Write-only edits do not cause the framework to invalidate computed
 		// fields. A revision will change them even when every other input matches.
 		for _, name := range []string{"updated_at", "status", "latest_revision_id", "active_revision_id", "latest_revision_status"} {

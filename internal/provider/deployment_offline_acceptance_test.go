@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -315,6 +316,25 @@ func (b *deploymentContractBackend) expectRevisionPosts(want int) resource.TestC
 		defer b.mu.Unlock()
 		if b.revisionPosts != want {
 			return fmt.Errorf("revision creations = %d, want %d", b.revisionPosts, want)
+		}
+		return nil
+	}
+}
+
+// expectTypes checks the type each variable was last sent with.
+func (b *deploymentContractBackend) expectTypes(want map[string]string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		got := map[string]string{}
+		for _, entry := range b.secrets {
+			if secret, ok := entry.(map[string]any); ok {
+				kind, _ := secret["type"].(string)
+				got[fmt.Sprint(secret["name"])] = kind
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			return fmt.Errorf("sent types = %v, want %v", got, want)
 		}
 		return nil
 	}

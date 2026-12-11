@@ -60,9 +60,9 @@ func TestAccDeploymentOfflineSplitEnvironment(t *testing.T) {
 		backend.mu.Lock()
 		defer backend.mu.Unlock()
 		backend.secrets = []any{
-			map[string]any{"name": "LOG_LEVEL", "value": "warn"},
-			map[string]any{"name": "API_TOKEN", "value": offlineSecretOne},
-			map[string]any{"name": "UNDECLARED_TOKEN", "value": offlineSecretOne},
+			map[string]any{"name": "LOG_LEVEL", "value": "warn", "type": "plain"},
+			map[string]any{"name": "API_TOKEN", "value": offlineSecretOne, "type": "secret"},
+			map[string]any{"name": "UNDECLARED_TOKEN", "value": offlineSecretOne, "type": "secret"},
 		}
 	}
 	testCase := resource.TestCase{
@@ -108,6 +108,7 @@ func TestAccDeploymentOfflineSplitEnvironmentImport(t *testing.T) {
 	backend.created = true
 	backend.image = "registry.example.com/agent:v1"
 	backend.latestRevision = offlineRevisionOne
+	backend.revisionSecret = offlineSecretOne
 	backend.secrets = []any{
 		map[string]any{"name": "LOG_LEVEL", "value": "info"},
 		map[string]any{"name": "API_TOKEN", "value": offlineSecretOne},
@@ -136,7 +137,12 @@ func TestAccDeploymentOfflineSplitEnvironmentImport(t *testing.T) {
 			{Config: hcl, ConfigVariables: variables, PlanOnly: true, ExpectNonEmptyPlan: true},
 			{Config: hcl, ConfigVariables: variables,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{deploymentPlanExcludesSecrets{}}},
-				Check: resource.ComposeAggregateTestCheckFunc(backend.expectRevisionPosts(0), deploymentStateExcludesSecrets,
+				// Matching values still need one revision: the API stores
+				// environment_variables as non-secret only once Terraform sends
+				// their type.
+				Check: resource.ComposeAggregateTestCheckFunc(backend.expectRevisionPosts(1), backend.expectTypes(map[string]string{
+					"LOG_LEVEL": "plain", "API_TOKEN": "secret",
+				}), deploymentStateExcludesSecrets,
 					resource.TestCheckResourceAttr("langsmith_deployment.test", "environment_variables.LOG_LEVEL", "info"))},
 			{Config: hcl, ConfigVariables: variables, PlanOnly: true, ExpectNonEmptyPlan: false},
 		},
@@ -186,8 +192,8 @@ func TestAccDeploymentOfflineSplitEnvironmentIgnoreChanges(t *testing.T) {
 		backend.mu.Lock()
 		defer backend.mu.Unlock()
 		backend.secrets = []any{
-			map[string]any{"name": "LOG_LEVEL", "value": "debug"},
-			map[string]any{"name": "API_TOKEN", "value": offlineSecretOne},
+			map[string]any{"name": "LOG_LEVEL", "value": "debug", "type": "plain"},
+			map[string]any{"name": "API_TOKEN", "value": offlineSecretOne, "type": "secret"},
 		}
 	}
 	resource.Test(t, resource.TestCase{

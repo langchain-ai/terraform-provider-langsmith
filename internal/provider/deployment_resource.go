@@ -167,7 +167,7 @@ func (r *DeploymentResource) Schema(ctx context.Context, req resource.SchemaRequ
 	}
 	resp.Schema = schema.Schema{
 		Version:             1,
-		MarkdownDescription: "Manages the desired state of a LangSmith deployment. Deployment revisions are created and tracked by the service; use the `langsmith_deployment_revision` data source to read one.\n\nThe v2 API has one environment map. Terraform separates it into ordinary `environment_variables`, which appear in plans and state, and sensitive write-only `secrets`. Their union replaces the entire API environment whenever either map is configured. Keys must not overlap. To migrate an existing `secrets` map, move ordinary entries into `environment_variables` without changing the combined keys or values; this records the public values in state without creating a revision. Moving a key from `secrets` into `environment_variables` later, once `environment_variables` is in state, creates one revision.\n\nUse `workspace_id` to select a workspace, or omit it to use the provider workspace. The former computed `tenant_id` attribute is now `workspace_id`; existing state is migrated automatically, but configuration references to `.tenant_id` must be updated to `.workspace_id`. Import an existing deployment with `<deployment_id>` using the provider workspace, or `<workspace_id>/<deployment_id>` for another workspace, using the same LangSmith API URL. For an agent-targeted deployment, append `/<agent_id>/<environment>` to the import ID. GitHub imports retain the configured branch when the API returns it and exclude the built image URI from writable inputs. Import does not populate either environment map because the API does not distinguish public values from secrets. Omit `environment_variables`, `secrets`, and `secrets_version` to preserve the existing environment without copying values into state. Configuring both maps after import records the public map in state; if their combined digest matches the remote environment, applying that plan creates no revision. When the API masks environment values, the digest cannot be compared and that first apply creates a revision. Subsequent plans are empty until configuration or remote values change. Review the plan after import before applying changes.\n\nSwitching from `name` to a matching `agent` target preserves the deployment when other configuration is unchanged. Changing to a different agent or environment requires replacement and can delete managed runtime data; that data is not migrated.",
+		MarkdownDescription: "Manages the desired state of a LangSmith deployment. Deployment revisions are created and tracked by the service; use the `langsmith_deployment_revision` data source to read one.\n\nThe v2 API has one environment map. Terraform separates it into ordinary `environment_variables`, which appear in plans and state, and sensitive write-only `secrets`. Their union replaces the entire API environment whenever either map is configured. Keys must not overlap. `environment_variables` are sent as `plain` and `secrets` as `secret`, so only `secrets` values are hidden when the deployment is read. To migrate an existing `secrets` map, move ordinary entries into `environment_variables` without changing the combined keys or values; the next apply creates one revision to store them as `plain`. Moving a key between `secrets` and `environment_variables` later also creates one revision. After upgrading the provider, existing entries get their type at the next revision; change `secrets_version` to create one.\n\nUse `workspace_id` to select a workspace, or omit it to use the provider workspace. The former computed `tenant_id` attribute is now `workspace_id`; existing state is migrated automatically, but configuration references to `.tenant_id` must be updated to `.workspace_id`. Import an existing deployment with `<deployment_id>` using the provider workspace, or `<workspace_id>/<deployment_id>` for another workspace, using the same LangSmith API URL. For an agent-targeted deployment, append `/<agent_id>/<environment>` to the import ID. GitHub imports retain the configured branch when the API returns it and exclude the built image URI from writable inputs. Import does not populate either environment map. Omit `environment_variables`, `secrets`, and `secrets_version` to preserve the existing environment without copying values into state. Configuring `environment_variables` after import creates one revision to store those entries as `plain`; configuring only `secrets` creates no revision when their digest matches the remote environment. When the API masks environment values, the digest cannot be compared and that first apply creates a revision. Subsequent plans are empty until configuration or remote values change. Review the plan after import before applying changes.\n\nSwitching from `name` to a matching `agent` target preserves the deployment when other configuration is unchanged. Changing to a different agent or environment requires replacement and can delete managed runtime data; that data is not migrated.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -633,8 +633,8 @@ func (r *DeploymentResource) read(ctx context.Context, id string, previous deplo
 			model.SecretsHash = hash
 		}
 		if !previous.EnvironmentVariables.IsNull() && !previous.EnvironmentVariables.IsUnknown() {
-			// The API does not distinguish public and secret entries. Only keys
-			// already classified as public may be copied into ordinary state.
+			// Only keys already classified as public may be copied into ordinary
+			// state; any other value belongs to the write-only secrets.
 			public := make(map[string]attr.Value)
 			declared := previous.EnvironmentVariables.Elements()
 			for _, entry := range result.Secrets {
@@ -642,7 +642,9 @@ func (r *DeploymentResource) read(ctx context.Context, id string, previous deplo
 				if !ok || entry.Value == nil {
 					continue
 				}
-				if isMaskedSecretValue(*entry.Value) {
+				// A masked value, or one not typed plain, stays out of
+				// ordinary state; the digest shows whether it changed.
+				if isMaskedSecretValue(*entry.Value) || entry.Type != "plain" {
 					public[entry.Name] = prior
 				} else {
 					public[entry.Name] = types.StringValue(*entry.Value)
@@ -1009,7 +1011,7 @@ func changedValue(state, plan types.String) bool {
 
 func revisionChanged(state, plan deploymentResourceModel) bool {
 	if changedValue(state.SecretsVersion, plan.SecretsVersion) || changedValue(state.SecretsHash, plan.SecretsHash) ||
-		publicEnvironmentChanged(state.EnvironmentVariables, plan.EnvironmentVariables) {
+		publicEnvironmentChanged(state.EnvironmentVariables, plan.EnvironmentVariables, plan.Secrets, state.SecretsHash) {
 		return true
 	}
 	if !reflect.DeepEqual(state.SourceRevisionConfig, plan.SourceRevisionConfig) {
@@ -1100,12 +1102,18 @@ func resourceSpecPayload(s *deploymentResourceSpecModel) map[string]any {
 	return p
 }
 
-func secretsPayload(maps ...types.Map) []map[string]string {
+// secretsPayload sends every variable with its type, so `environment_variables`
+// are shown and `secrets` stay hidden. A name in both attributes stays secret.
+func secretsPayload(environmentVariables, secrets types.Map) []map[string]string {
 	values := map[string]string{}
-	for _, m := range maps {
-		for key, value := range stringMap(m) {
-			values[key] = value
-		}
+	kinds := map[string]string{}
+	for key, value := range stringMap(environmentVariables) {
+		values[key] = value
+		kinds[key] = "plain"
+	}
+	for key, value := range stringMap(secrets) {
+		values[key] = value
+		kinds[key] = "secret"
 	}
 	keys := make([]string, 0, len(values))
 	for k := range values {
@@ -1114,7 +1122,7 @@ func secretsPayload(maps ...types.Map) []map[string]string {
 	sort.Strings(keys)
 	out := make([]map[string]string, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, map[string]string{"name": k, "value": values[k]})
+		out = append(out, map[string]string{"name": k, "value": values[k], "type": kinds[k]})
 	}
 	return out
 }
