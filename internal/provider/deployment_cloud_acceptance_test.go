@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -294,12 +295,8 @@ func (b *cloudDeploymentBackend) ServeHTTP(w http.ResponseWriter, req *http.Requ
 			if payload.DisplayName != nil {
 				b.deployment.DisplayName = payload.DisplayName
 			}
-			for key, value := range payload.SourceConfig {
-				b.deployment.SourceConfig[key] = value
-			}
-			for key, value := range payload.SourceRevisionConfig {
-				b.deployment.SourceRevisionConfig[key] = value
-			}
+			maps.Copy(b.deployment.SourceConfig, payload.SourceConfig)
+			maps.Copy(b.deployment.SourceRevisionConfig, payload.SourceRevisionConfig)
 			if req.Method == http.MethodPost {
 				b.revisionPosts++
 				revision := fmt.Sprintf("00000000-0000-0000-0000-%012d", b.revisionPosts)

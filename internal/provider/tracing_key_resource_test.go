@@ -37,8 +37,8 @@ func TestTracingKeyLifecycle(t *testing.T) {
 	ctx := context.Background()
 	expiresAt := "2030-01-01T00:00:00.123456+00:00"
 	result := tracingKeyAPIResponse{
-		serviceKeyAPIResponse: serviceKeyAPIResponse{ID: "key-id", Description: "Tracing automation", ShortKey: "redacted", ExpiresAt: &expiresAt, WorkspaceNames: []string{"Production"}},
-		WorkspaceIDs:          []string{"workspace-id"}, IsTracingKey: true,
+		ID: "key-id", Description: "Tracing automation", ShortKey: "redacted", ExpiresAt: &expiresAt, WorkspaceNames: []string{"Production"},
+		WorkspaceIDs: []string{"workspace-id"}, IsTracingKey: true,
 	}
 	exists := false
 	supportChecks := 0
@@ -239,7 +239,7 @@ func TestTracingKeyRejectsUnexpectedReadResponse(t *testing.T) {
 					writeJSON(t, w, map[string]any{"instance_flags": map[string]bool{"tracing_keys_service_account_management_supported": true}})
 					return
 				}
-				result := tracingKeyAPIResponse{serviceKeyAPIResponse: serviceKeyAPIResponse{ID: "key-id"}}
+				result := tracingKeyAPIResponse{ID: "key-id"}
 				if scenario == "different key" {
 					result.ID = "other-id"
 					result.IsTracingKey = true

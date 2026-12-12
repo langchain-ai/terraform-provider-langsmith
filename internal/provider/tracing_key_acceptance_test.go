@@ -91,8 +91,8 @@ func TestAccTracingKey(t *testing.T) {
 				nextID++
 				id := fmt.Sprintf("22222222-2222-2222-2222-%012d", nextID)
 				result := tracingKeyAPIResponse{
-					serviceKeyAPIResponse: serviceKeyAPIResponse{ID: id, Description: payload.Description, ExpiresAt: payload.ExpiresAt, ShortKey: "redacted", WorkspaceNames: []string{"Production"}},
-					WorkspaceIDs:          payload.Workspaces, IsTracingKey: true,
+					ID: id, Description: payload.Description, ExpiresAt: payload.ExpiresAt, ShortKey: "redacted", WorkspaceNames: []string{"Production"},
+					WorkspaceIDs: payload.Workspaces, IsTracingKey: true,
 				}
 				keys[id] = result
 				result.Key = "one-time-secret-" + id

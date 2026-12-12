@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -480,9 +481,7 @@ func (b *deploymentContractBackend) create(w http.ResponseWriter, req *http.Requ
 		b.listenerID = &listenerID
 	}
 	if spec, ok := sourceConfig["resource_spec"].(map[string]any); ok {
-		for key, value := range spec {
-			b.resourceSpec[key] = value
-		}
+		maps.Copy(b.resourceSpec, spec)
 	}
 	// DeploymentCreateRequest has no display_name field, which is why the
 	// provider needs a follow-up PATCH to set one.

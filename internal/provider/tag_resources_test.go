@@ -121,7 +121,7 @@ func TestTaggingResourceLifecycleRequests(t *testing.T) {
 			if req.URL.Path != "/api/v1/workspaces/current/tags/resource" || req.URL.Query().Get("resource_type") != "project" || req.URL.Query().Get("resource_id") != "project-id" {
 				t.Fatalf("unexpected read URL: %s", req.URL.String())
 			}
-			writeJSON(t, w, []tagKeyWithTaggingsAPI{{Values: []tagValueWithTaggingsAPI{{tagValueAPI: tagValueAPI{ID: "value-id"}, Taggings: []taggingAPI{{ID: "tagging-id", TagValueID: "value-id", ResourceType: "project", ResourceID: "project-id", CreatedAt: "created"}}}}}})
+			writeJSON(t, w, []tagKeyWithTaggingsAPI{{Values: []tagValueWithTaggingsAPI{{ID: "value-id", Taggings: []taggingAPI{{ID: "tagging-id", TagValueID: "value-id", ResourceType: "project", ResourceID: "project-id", CreatedAt: "created"}}}}}})
 		case http.MethodDelete:
 			if req.URL.Path != "/api/v1/workspaces/current/taggings/tagging-id" {
 				t.Fatalf("DELETE path = %q", req.URL.Path)

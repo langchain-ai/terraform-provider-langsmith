@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"reflect"
 	"slices"
@@ -719,9 +720,7 @@ func (r *DeploymentResource) update(ctx context.Context, state, plan deploymentR
 		if sourceConfig == nil {
 			sourceConfig = map[string]any{}
 		}
-		for key, value := range repository {
-			sourceConfig[key] = value
-		}
+		maps.Copy(sourceConfig, repository)
 		if revisionInPatch {
 			for key, value := range payload {
 				if key != "source_config" {
@@ -729,9 +728,7 @@ func (r *DeploymentResource) update(ctx context.Context, state, plan deploymentR
 				}
 			}
 			if revisionSource, ok := payload["source_config"].(map[string]any); ok {
-				for key, value := range revisionSource {
-					sourceConfig[key] = value
-				}
+				maps.Copy(sourceConfig, revisionSource)
 			}
 			needsRevision = false
 		}
@@ -797,13 +794,9 @@ func (r *DeploymentResource) revisionUpdatePayload(ctx context.Context, id strin
 	// model. Read immediately before writing so omitted fields keep their values.
 	merged := map[string]any{}
 	if existing, ok := current.SourceConfig["resource_spec"].(map[string]any); ok {
-		for key, value := range existing {
-			merged[key] = value
-		}
+		maps.Copy(merged, existing)
 	}
-	for key, value := range resourceSpecPayload(plan.SourceConfig.ResourceSpec) {
-		merged[key] = value
-	}
+	maps.Copy(merged, resourceSpecPayload(plan.SourceConfig.ResourceSpec))
 	sourceConfig := revisionSourceConfig(plan.SourceConfig)
 	sourceConfig["resource_spec"] = merged
 	payload["source_config"] = sourceConfig

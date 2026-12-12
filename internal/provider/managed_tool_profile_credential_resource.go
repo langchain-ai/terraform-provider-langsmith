@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"strings"
@@ -88,9 +89,7 @@ func (r *managedToolProfileCredentialResource) Schema(_ context.Context, _ resou
 			},
 		},
 	}
-	for name, attribute := range attributes {
-		resp.Schema.Attributes[name] = attribute
-	}
+	maps.Copy(resp.Schema.Attributes, attributes)
 }
 
 // writeOnlyCredentialAttributes are fields_wo and fields_wo_version, shared by

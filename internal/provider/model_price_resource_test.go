@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -133,9 +134,7 @@ func (b *modelPriceBackend) decode(req *http.Request) map[string]any {
 
 func (b *modelPriceBackend) response(id string, entry *modelPriceBackendEntry) map[string]any {
 	result := map[string]any{"id": id, "tenant_id": nil, "organization_id": nil, "scope": "WORKSPACE"}
-	for key, value := range entry.body {
-		result[key] = value
-	}
+	maps.Copy(result, entry.body)
 	switch {
 	case entry.builtin:
 		result["scope"] = "BUILTIN"

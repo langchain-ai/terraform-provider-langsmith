@@ -394,8 +394,8 @@ func workspaceMembershipPendingMemberPath(pendingIdentityID string) string {
 
 func parseWorkspaceMembershipImportID(value string) (string, string, error) {
 	value = strings.TrimSpace(value)
-	if strings.HasPrefix(value, "workspace/") {
-		workspaceID, email, ok := strings.Cut(strings.TrimPrefix(value, "workspace/"), "/email/")
+	if after, ok := strings.CutPrefix(value, "workspace/"); ok {
+		workspaceID, email, ok := strings.Cut(after, "/email/")
 		if !ok {
 			return "", "", errors.New("use import ID format `<workspace_id>/<email>` or `workspace/<workspace_id>/email/<email>`")
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"strings"
@@ -91,9 +92,7 @@ func (r *managedToolServerCredentialResource) Schema(_ context.Context, _ resour
 			},
 		},
 	}
-	for name, attribute := range writeOnlyCredentialAttributes("on create and whenever the version changes") {
-		resp.Schema.Attributes[name] = attribute
-	}
+	maps.Copy(resp.Schema.Attributes, writeOnlyCredentialAttributes("on create and whenever the version changes"))
 }
 
 func (r *managedToolServerCredentialResource) ConfigValidators(context.Context) []resource.ConfigValidator {

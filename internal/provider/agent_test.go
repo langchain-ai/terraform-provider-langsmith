@@ -264,9 +264,7 @@ func (b *agentContractBackend) ServeHTTP(w http.ResponseWriter, req *http.Reques
 			b.t.Errorf("unexpected ID: %v", body["id"])
 		}
 		b.agent = map[string]any{"id": "test-agent", "name": "test-agent", "source_type": "EXTERNAL", "agent_type": "CUSTOM", "owner_id": nil, "created_at": "2026-01-01T00:00:00Z"}
-		for key, value := range body {
-			b.agent[key] = value
-		}
+		maps.Copy(b.agent, body)
 		var environments []map[string]string
 		for _, name := range []string{"STAGING", "PRODUCTION", "LOCAL", "DEVELOPMENT"} {
 			environments = append(environments, map[string]string{"id": "env-" + name, "agent_id": "test-agent", "environment": name, "tracer_session_id": "project-" + name, "tracer_session_name": "test-agent-" + name})

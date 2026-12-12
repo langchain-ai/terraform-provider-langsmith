@@ -330,8 +330,8 @@ func TestManagedToolKitServersLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			kit.Servers = nil
-			for i := len(servers) - 1; i >= 0; i-- {
-				server := servers[i]
+			for _, server := range slices.Backward(servers) {
+
 				slices.Reverse(server.ExcludeTools)
 				kit.Servers = append(kit.Servers, server)
 			}

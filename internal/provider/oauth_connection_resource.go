@@ -441,8 +441,7 @@ func oauthConnectionError(err error) string {
 			return safe.Error()
 		}
 	}
-	var apiErr *langsmith.Error
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*langsmith.Error](err); ok {
 		return fmt.Sprintf("LangSmith OAuth request failed (HTTP %d). Response details are suppressed to protect credentials.", apiErr.StatusCode)
 	}
 	return "LangSmith OAuth request failed. Details are suppressed to protect credentials; verify the configuration and connectivity."
