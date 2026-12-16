@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.25](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.24...v0.0.25) (2026-12-16)
+
+
+### Features
+
+* **terraform:** langsmith_secret_connection, and Robin's Notion token in Terraform ([efc153f](https://github.com/langchain-ai/terraform-provider-langsmith/commit/efc153fba446b0b970b5ac8a635a5c2855f80d2c))
+
 ## [0.0.24](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.23...v0.0.24) (2026-12-13)
 
 
