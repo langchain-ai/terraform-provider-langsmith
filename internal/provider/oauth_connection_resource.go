@@ -103,8 +103,8 @@ func (r *oauthConnectionResource) Schema(_ context.Context, _ resource.SchemaReq
 			MarkdownDescription: description,
 		}
 	}
-	authMethod := inPlace("OAuth token endpoint authentication method. Updates the owned provider in place.")
-	authMethod.Validators = []validator.String{stringvalidator.OneOf("client_secret_basic", "client_secret_post", "none")}
+	authMethod := inPlace("OAuth token endpoint authentication method: `client_secret_basic`, `client_secret_post`, `private_key_jwt` or `none`. With `private_key_jwt` LangSmith signs each token request with the client's RSA private key (RFC 7523), which `client_secret_env` then holds in PEM form; it is for `authorization_code` only. Changing to or from `private_key_jwt` sends `client_secret_env`'s value as the new credential. Updates the owned provider in place.")
+	authMethod.Validators = []validator.String{stringvalidator.OneOf("client_secret_basic", "client_secret_post", oauthPrivateKeyJWT, "none")}
 	displayName := inPlace("Connection display name. Updates in place without renaming the OAuth provider.")
 	authorizationURL := inPlace("OAuth authorization endpoint URL. Required for `authorization_code` and omitted for `client_credentials`. Updates the owned provider in place.")
 	authorizationURL.Required = false
@@ -120,7 +120,7 @@ func (r *oauthConnectionResource) Schema(_ context.Context, _ resource.SchemaReq
 			"slug":                  required("Connection slug, usable as a managed tool server's agent_auth_connection_slug. Changes require replacement."),
 			"display_name":          displayName,
 			"client_id":             inPlace("OAuth app client ID. Updates the owned provider in place; users must authorize again, since their refresh tokens belong to the old client."),
-			"client_secret_env":     schema.StringAttribute{Optional: true, MarkdownDescription: "Name of the local environment variable containing the OAuth app secret, not the secret itself. Required for confidential client authentication. Changing it sends the named variable's value as the new secret.", Validators: []validator.String{stringvalidator.LengthAtLeast(1)}},
+			"client_secret_env":     schema.StringAttribute{Optional: true, MarkdownDescription: "Name of the local environment variable containing the OAuth app secret, not the secret itself: the client secret, or with `private_key_jwt` the unencrypted PEM RSA private key (2048 bits or more). Required for confidential client authentication. Changing it sends the named variable's value as the new secret.", Validators: []validator.String{stringvalidator.LengthAtLeast(1)}},
 			"client_secret_version": schema.StringAttribute{Optional: true, MarkdownDescription: "Nonsecret rotation revision. Change this after updating the environment secret to send the new secret in place. The revision, but not the secret, is stored in state.", Validators: []validator.String{stringvalidator.LengthAtLeast(1)}},
 			"grant_type": schema.StringAttribute{
 				Optional: true, Computed: true, Default: stringdefault.StaticString(oauthGrantAuthorizationCode),
@@ -155,7 +155,7 @@ func (r *oauthConnectionResource) ValidateConfig(ctx context.Context, req resour
 	if config.TokenEndpointAuthMethod.IsUnknown() || config.TokenEndpointAuthMethod.IsNull() || config.ClientSecretEnv.IsUnknown() {
 		return
 	}
-	if clientCredentials && config.TokenEndpointAuthMethod.ValueString() == "none" {
+	if clientCredentials && (config.TokenEndpointAuthMethod.ValueString() == "none" || config.TokenEndpointAuthMethod.ValueString() == oauthPrivateKeyJWT) {
 		resp.Diagnostics.AddAttributeError(path.Root("token_endpoint_auth_method"), "Public Client Credentials Client", errOAuthClientCredentialsPublic.Error())
 		return
 	}
@@ -363,7 +363,11 @@ func oauthProviderPatch(ctx context.Context, plan, state oauthConnectionModel) (
 		return nil, errOAuthPublicClientSecret
 	case public && state.TokenEndpointAuthMethod.ValueString() != "none":
 		provider["client_secret"] = nil
-	case !public && (state.TokenEndpointAuthMethod.ValueString() == "none" || !plan.ClientSecretEnv.Equal(state.ClientSecretEnv) || !plan.ClientSecretVersion.Equal(state.ClientSecretVersion)):
+	// A private_key_jwt provider keeps its private key in place of a client
+	// secret, so a switch to or from it sends the new credential.
+	case !public && (state.TokenEndpointAuthMethod.ValueString() == "none" ||
+		(plan.TokenEndpointAuthMethod.ValueString() == oauthPrivateKeyJWT) != (state.TokenEndpointAuthMethod.ValueString() == oauthPrivateKeyJWT) ||
+		!plan.ClientSecretEnv.Equal(state.ClientSecretEnv) || !plan.ClientSecretVersion.Equal(state.ClientSecretVersion)):
 		secret, ok := os.LookupEnv(plan.ClientSecretEnv.ValueString())
 		if plan.ClientSecretEnv.IsNull() || !ok || secret == "" {
 			return nil, errOAuthSecretEnv
@@ -427,12 +431,17 @@ func oauthConnectionFromAPI(result oauthConnectionAPI, previous oauthConnectionM
 	return previous, nil
 }
 
+// oauthPrivateKeyJWT signs token requests with the client's private key, which
+// client_secret_env holds.
+const oauthPrivateKeyJWT = "private_key_jwt"
+
 var errOAuthSecretEnv = errors.New("client_secret_env must name a nonempty environment variable for confidential client authentication")
 var errOAuthPublicClientSecret = errors.New("client_secret_env must be omitted when token_endpoint_auth_method is none")
 var errOAuthGrantType = errors.New("only authorization_code and client_credentials OAuth providers are supported by this resource")
 var errOAuthAuthorizationURL = errors.New("authorization_url is required for authorization_code")
 var errOAuthClientCredentialsAuthorizationURL = errors.New("authorization_url must be omitted for client_credentials")
 var errOAuthClientCredentialsPublic = errors.New("client_credentials requires client_secret_basic or client_secret_post")
+
 var errOAuthProviderMissing = errors.New("the connection's OAuth provider was not found; verify access or explicitly replace the connection")
 
 func oauthConnectionError(err error) string {

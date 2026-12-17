@@ -50,14 +50,14 @@ output "oauth_provider_id" {
 - `client_id` (String) OAuth app client ID. Updates the owned provider in place; users must authorize again, since their refresh tokens belong to the old client.
 - `display_name` (String) Connection display name. Updates in place without renaming the OAuth provider.
 - `slug` (String) Connection slug, usable as a managed tool server's agent_auth_connection_slug. Changes require replacement.
-- `token_endpoint_auth_method` (String) OAuth token endpoint authentication method. Updates the owned provider in place.
+- `token_endpoint_auth_method` (String) OAuth token endpoint authentication method: `client_secret_basic`, `client_secret_post`, `private_key_jwt` or `none`. With `private_key_jwt` LangSmith signs each token request with the client's RSA private key (RFC 7523), which `client_secret_env` then holds in PEM form; it is for `authorization_code` only. Changing to or from `private_key_jwt` sends `client_secret_env`'s value as the new credential. Updates the owned provider in place.
 - `token_url` (String) OAuth token endpoint URL. Updates the owned provider in place.
 
 ### Optional
 
 - `allowed_scopes` (Set of String) Allowed OAuth scopes. Defaults to an empty set. Updates in place.
 - `authorization_url` (String) OAuth authorization endpoint URL. Required for `authorization_code` and omitted for `client_credentials`. Updates the owned provider in place.
-- `client_secret_env` (String) Name of the local environment variable containing the OAuth app secret, not the secret itself. Required for confidential client authentication. Changing it sends the named variable's value as the new secret.
+- `client_secret_env` (String) Name of the local environment variable containing the OAuth app secret, not the secret itself: the client secret, or with `private_key_jwt` the unencrypted PEM RSA private key (2048 bits or more). Required for confidential client authentication. Changing it sends the named variable's value as the new secret.
 - `client_secret_version` (String) Nonsecret rotation revision. Change this after updating the environment secret to send the new secret in place. The revision, but not the secret, is stored in state.
 - `default_scopes` (Set of String) Default OAuth scopes. Defaults to an empty set. Updates in place.
 - `grant_type` (String) OAuth grant: `authorization_code` (default) or `client_credentials`. Changes require replacement.

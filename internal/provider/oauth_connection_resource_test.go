@@ -380,6 +380,9 @@ func TestOAuthConnectionValidateConfig(t *testing.T) {
 		{name: "client credentials", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), grant: clientCredentials, noURL: true},
 		{name: "client credentials rejects authorization URL", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), grant: clientCredentials, wantError: true},
 		{name: "client credentials rejects public client", method: types.StringValue("none"), env: types.StringNull(), grant: clientCredentials, noURL: true, wantError: true},
+		{name: "client credentials rejects private key JWT", method: types.StringValue("private_key_jwt"), env: types.StringValue("OAUTH_KEY"), grant: clientCredentials, noURL: true, wantError: true},
+		{name: "private key JWT requires reference", method: types.StringValue("private_key_jwt"), env: types.StringNull(), wantError: true},
+		{name: "private key JWT configured", method: types.StringValue("private_key_jwt"), env: types.StringValue("OAUTH_KEY")},
 		{name: "authorization code requires authorization URL", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), noURL: true, wantError: true},
 		{name: "confidential requires reference", method: types.StringValue("client_secret_basic"), env: types.StringNull(), wantError: true},
 		{name: "confidential configured", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET")},
@@ -462,6 +465,12 @@ func TestOAuthConnectionUpdateSecret(t *testing.T) {
 		{name: "env change rotates", before: func(m *oauthConnectionModel) { m.ClientSecretEnv = types.StringValue("OLD_ENV") }, want: secret},
 		{name: "public to confidential sends secret", before: public, want: secret},
 		{name: "confidential to public clears secret", after: public, want: "clear"},
+		{name: "secret to private key JWT sends key", after: func(m *oauthConnectionModel) { m.TokenEndpointAuthMethod = types.StringValue("private_key_jwt") }, want: secret},
+		{name: "private key JWT to secret sends secret", before: func(m *oauthConnectionModel) { m.TokenEndpointAuthMethod = types.StringValue("private_key_jwt") }, want: secret},
+		{name: "private key JWT scope change keeps key", before: func(m *oauthConnectionModel) { m.TokenEndpointAuthMethod = types.StringValue("private_key_jwt") }, after: func(m *oauthConnectionModel) {
+			m.TokenEndpointAuthMethod = types.StringValue("private_key_jwt")
+			m.DefaultScopes = oauthScopeSet([]string{"tools:write"})
+		}},
 		{name: "missing secret fails", after: func(m *oauthConnectionModel) { m.ClientSecretEnv = types.StringValue("TF_TEST_OAUTH_UNSET") }, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
