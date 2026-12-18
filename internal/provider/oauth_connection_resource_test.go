@@ -31,6 +31,7 @@ func oauthConnectionTestModel() oauthConnectionModel {
 		TokenURL:                types.StringValue("https://identity.example.com/token"),
 		TokenEndpointAuthMethod: types.StringValue("client_secret_basic"),
 		DefaultScopes:           oauthScopeSet([]string{"tools:read"}), AllowedScopes: oauthScopeSet([]string{"tools:read", "tools:write"}),
+		AllowedOrigins: types.SetNull(types.StringType),
 	}
 }
 
@@ -594,5 +595,97 @@ func TestOAuthConnectionClientCredentials(t *testing.T) {
 	res.Update(ctx, resource.UpdateRequest{Plan: oauthConnectionTestPlan(t, model), State: read.State}, &updated)
 	if updated.Diagnostics.HasError() {
 		t.Fatal(updated.Diagnostics)
+	}
+}
+
+func TestOAuthConnectionAllowedOrigins(t *testing.T) {
+	t.Setenv("TF_TEST_OAUTH_CLIENT_SECRET", "synthetic-oauth-client-secret")
+	ctx := context.Background()
+	modal := oauthScopeSet([]string{"https://mcp.example.com"})
+
+	for _, tc := range []struct {
+		name       string
+		configured types.Set
+		wantSent   []any
+		wantState  types.Set
+	}{
+		{name: "configured origins are sent", configured: modal, wantSent: []any{"https://mcp.example.com"}, wantState: modal},
+		{name: "omitted origins are left to the API", configured: types.SetUnknown(types.StringType), wantState: oauthScopeSet(nil)},
+	} {
+		t.Run("create "+tc.name, func(t *testing.T) {
+			var sent []any
+			res := oauthConnectionTestResource(t, func(w http.ResponseWriter, req *http.Request) {
+				var payload struct {
+					Credential struct {
+						Provider map[string]any `json:"provider"`
+					} `json:"credential"`
+				}
+				decodeJSON(t, req, &payload)
+				if origins, ok := payload.Credential.Provider["allowed_origins"]; ok {
+					sent = mustAs[[]any](t, origins)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				writeJSON(t, w, oauthConnectionTestAPI())
+			})
+			plan := oauthConnectionTestModel()
+			plan.AllowedOrigins = tc.configured
+			model, err := res.createOAuthConnection(ctx, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fmt.Sprint(sent) != fmt.Sprint(tc.wantSent) {
+				t.Errorf("sent allowed_origins = %v, want %v", sent, tc.wantSent)
+			}
+			if !model.AllowedOrigins.Equal(tc.wantState) {
+				t.Errorf("state allowed_origins = %v, want %v", model.AllowedOrigins, tc.wantState)
+			}
+		})
+	}
+
+	t.Run("read refreshes origins", func(t *testing.T) {
+		res := oauthConnectionTestResource(t, func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/v1/agent-auth/oauth-providers/provider-id" {
+				writeJSON(t, w, oauthProviderAPI{
+					ClientID: "example-client", TokenURL: "https://identity.example.com/token",
+					TokenEndpointAuthMethod: "client_secret_basic", GrantType: oauthGrantAuthorizationCode,
+					AllowedOrigins: []string{"https://mcp.example.com"},
+				})
+				return
+			}
+			writeJSON(t, w, oauthConnectionTestAPI())
+		})
+		state := oauthConnectionTestModel()
+		state.ID = types.StringValue("connection-id")
+		state.AllowedOrigins = types.SetNull(types.StringType)
+		model, err := res.readOAuthConnection(ctx, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !model.AllowedOrigins.Equal(modal) {
+			t.Errorf("allowed_origins = %v", model.AllowedOrigins)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		plan, state types.Set
+		wantSent    bool
+	}{
+		{name: "omitted keeps the provider's origins", plan: types.SetUnknown(types.StringType), state: modal},
+		{name: "unchanged origins are not resent", plan: modal, state: modal},
+		{name: "changed origins are sent", plan: modal, state: oauthScopeSet(nil), wantSent: true},
+	} {
+		t.Run("update "+tc.name, func(t *testing.T) {
+			plan, state := oauthConnectionTestModel(), oauthConnectionTestModel()
+			plan.AllowedOrigins, state.AllowedOrigins = tc.plan, tc.state
+			patch, err := oauthProviderPatch(ctx, plan, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, sent := patch["allowed_origins"]; sent != tc.wantSent {
+				t.Errorf("allowed_origins sent = %v, want %v (%v)", sent, tc.wantSent, patch["allowed_origins"])
+			}
+		})
 	}
 }

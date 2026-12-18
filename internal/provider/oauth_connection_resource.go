@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -56,6 +57,7 @@ type oauthConnectionModel struct {
 	TokenEndpointAuthMethod types.String `tfsdk:"token_endpoint_auth_method"`
 	DefaultScopes           types.Set    `tfsdk:"default_scopes"`
 	AllowedScopes           types.Set    `tfsdk:"allowed_scopes"`
+	AllowedOrigins          types.Set    `tfsdk:"allowed_origins"`
 }
 
 type oauthConnectionAPI struct {
@@ -76,6 +78,7 @@ type oauthProviderAPI struct {
 	GrantType               string   `json:"grant_type"`
 	DefaultScopes           []string `json:"default_scopes"`
 	AllowedScopes           []string `json:"allowed_scopes"`
+	AllowedOrigins          []string `json:"allowed_origins"`
 }
 
 func NewOAuthConnectionResource() resource.Resource {
@@ -133,6 +136,11 @@ func (r *oauthConnectionResource) Schema(_ context.Context, _ resource.SchemaReq
 			"token_endpoint_auth_method": authMethod,
 			"default_scopes":             scopes("Default OAuth scopes. Defaults to an empty set. Updates in place."),
 			"allowed_scopes":             scopes("Allowed OAuth scopes. Defaults to an empty set. Updates in place."),
+			"allowed_origins": schema.SetAttribute{
+				Optional: true, Computed: true, ElementType: types.StringType,
+				PlanModifiers:       []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Server origins, as bare `https://host[:port]`, that may receive this connection's tokens. A `langsmith_managed_tool_server` can use the connection only when its `upstream_url` origin is listed. At most 10. When omitted, the provider's current origins are kept. Updates in place; adding an origin makes users authorize again.",
+			},
 		},
 	}
 }
@@ -224,6 +232,13 @@ func (r *oauthConnectionResource) createOAuthConnection(ctx context.Context, pla
 	}
 	provider["default_scopes"] = defaultScopes
 	provider["allowed_scopes"] = allowedScopes
+	if origins, configured, err := oauthAllowedOrigins(ctx, plan); err != nil {
+		return plan, err
+	} else if configured {
+		provider["allowed_origins"] = origins
+	} else {
+		plan.AllowedOrigins = oauthScopeSet(nil)
+	}
 	payload := map[string]any{
 		"slug": plan.Slug.ValueString(), "display_name": plan.DisplayName.ValueString(),
 		"credential": map[string]any{"kind": "oauth2", "provider": provider},
@@ -282,6 +297,7 @@ func (r *oauthConnectionResource) readOAuthConnection(ctx context.Context, state
 	model.TokenEndpointAuthMethod = types.StringValue(provider.TokenEndpointAuthMethod)
 	model.DefaultScopes = oauthScopeSet(provider.DefaultScopes)
 	model.AllowedScopes = oauthScopeSet(provider.AllowedScopes)
+	model.AllowedOrigins = oauthScopeSet(provider.AllowedOrigins)
 	return model, nil
 }
 
@@ -299,6 +315,12 @@ func (r *oauthConnectionResource) Update(ctx context.Context, req resource.Updat
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to Update OAuth Connection", oauthConnectionError(err))
 		return
+	}
+	if model.AllowedOrigins.IsUnknown() {
+		model.AllowedOrigins = state.AllowedOrigins
+		if model.AllowedOrigins.IsNull() || model.AllowedOrigins.IsUnknown() {
+			model.AllowedOrigins = oauthScopeSet(nil)
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
@@ -357,6 +379,11 @@ func oauthProviderPatch(ctx context.Context, plan, state oauthConnectionModel) (
 	if !plan.AuthorizationURL.IsNull() {
 		provider["authorization_url"] = plan.AuthorizationURL.ValueString()
 	}
+	if origins, configured, err := oauthAllowedOrigins(ctx, plan); err != nil {
+		return nil, err
+	} else if configured && !plan.AllowedOrigins.Equal(state.AllowedOrigins) {
+		provider["allowed_origins"] = origins
+	}
 	public := plan.TokenEndpointAuthMethod.ValueString() == "none"
 	switch {
 	case public && !plan.ClientSecretEnv.IsNull():
@@ -406,6 +433,19 @@ func (r *oauthConnectionResource) ImportState(ctx context.Context, req resource.
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("workspace_id"), parts[0])...)
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), parts[len(parts)-1])...)
+}
+
+// oauthAllowedOrigins reports the configured origins. An omitted attribute
+// leaves the provider's origins as they are.
+func oauthAllowedOrigins(ctx context.Context, plan oauthConnectionModel) ([]string, bool, error) {
+	if plan.AllowedOrigins.IsNull() || plan.AllowedOrigins.IsUnknown() {
+		return nil, false, nil
+	}
+	origins := []string{}
+	if diags := plan.AllowedOrigins.ElementsAs(ctx, &origins, false); diags.HasError() {
+		return nil, false, errors.New("invalid allowed_origins")
+	}
+	return origins, true, nil
 }
 
 func oauthScopeSet(scopes []string) types.Set {
