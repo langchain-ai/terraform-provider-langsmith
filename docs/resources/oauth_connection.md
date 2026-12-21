@@ -57,6 +57,7 @@ output "oauth_provider_id" {
 
 - `allowed_origins` (Set of String) Server origins, as bare `https://host[:port]`, that may receive this connection's tokens. A `langsmith_managed_tool_server` can use the connection only when its `upstream_url` origin is listed. At most 10. When omitted, the provider's current origins are kept. Updates in place; adding an origin makes users authorize again.
 - `allowed_scopes` (Set of String) Allowed OAuth scopes. Defaults to an empty set. Updates in place.
+- `authorization_params` (Map of String) Extra query parameters added to the OAuth authorization URL (for example `resource` for RFC 8707 MCP resource indicators, which LangSmith also sends on token requests). Must be omitted for `client_credentials`. When omitted, the provider's current parameters are kept. Updates in place and refreshes existing tokens.
 - `authorization_url` (String) OAuth authorization endpoint URL. Required for `authorization_code` and omitted for `client_credentials`. Updates the owned provider in place.
 - `client_secret_env` (String) Name of the local environment variable containing the OAuth app secret, not the secret itself: the client secret, or with `private_key_jwt` the unencrypted PEM RSA private key (2048 bits or more). Required for confidential client authentication. Changing it sends the named variable's value as the new secret.
 - `client_secret_version` (String) Nonsecret rotation revision. Change this after updating the environment secret to send the new secret in place. The revision, but not the secret, is stored in state.

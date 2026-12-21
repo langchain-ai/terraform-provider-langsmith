@@ -28,6 +28,7 @@ func oauthConnectionTestModel() oauthConnectionModel {
 		ClientSecretVersion:     types.StringValue("revision-1"),
 		GrantType:               types.StringValue(oauthGrantAuthorizationCode),
 		AuthorizationURL:        types.StringValue("https://identity.example.com/authorize"),
+		AuthorizationParams:     types.MapNull(types.StringType),
 		TokenURL:                types.StringValue("https://identity.example.com/token"),
 		TokenEndpointAuthMethod: types.StringValue("client_secret_basic"),
 		DefaultScopes:           oauthScopeSet([]string{"tools:read"}), AllowedScopes: oauthScopeSet([]string{"tools:read", "tools:write"}),
@@ -371,19 +372,23 @@ func TestOAuthConnectionImports(t *testing.T) {
 
 func TestOAuthConnectionValidateConfig(t *testing.T) {
 	clientCredentials := types.StringValue(oauthGrantClientCredentials)
+	resourceParam := oauthStringMap(map[string]string{"resource": "https://mcp.example.com/mcp"})
 	for _, tc := range []struct {
 		name        string
 		method, env types.String
 		grant       types.String
+		params      types.Map
 		noURL       bool
 		wantError   bool
 	}{
 		{name: "client credentials", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), grant: clientCredentials, noURL: true},
 		{name: "client credentials rejects authorization URL", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), grant: clientCredentials, wantError: true},
+		{name: "client credentials rejects authorization params", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), grant: clientCredentials, params: resourceParam, noURL: true, wantError: true},
+		{name: "client credentials allows empty authorization params", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), grant: clientCredentials, params: oauthStringMap(nil), noURL: true},
 		{name: "client credentials rejects public client", method: types.StringValue("none"), env: types.StringNull(), grant: clientCredentials, noURL: true, wantError: true},
 		{name: "client credentials rejects private key JWT", method: types.StringValue("private_key_jwt"), env: types.StringValue("OAUTH_KEY"), grant: clientCredentials, noURL: true, wantError: true},
 		{name: "private key JWT requires reference", method: types.StringValue("private_key_jwt"), env: types.StringNull(), wantError: true},
-		{name: "private key JWT configured", method: types.StringValue("private_key_jwt"), env: types.StringValue("OAUTH_KEY")},
+		{name: "private key JWT configured", method: types.StringValue("private_key_jwt"), env: types.StringValue("OAUTH_KEY"), params: resourceParam},
 		{name: "authorization code requires authorization URL", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET"), noURL: true, wantError: true},
 		{name: "confidential requires reference", method: types.StringValue("client_secret_basic"), env: types.StringNull(), wantError: true},
 		{name: "confidential configured", method: types.StringValue("client_secret_post"), env: types.StringValue("OAUTH_SECRET")},
@@ -398,6 +403,9 @@ func TestOAuthConnectionValidateConfig(t *testing.T) {
 			model.ClientSecretEnv = tc.env
 			if !tc.grant.IsNull() {
 				model.GrantType = tc.grant
+			}
+			if !tc.params.IsNull() {
+				model.AuthorizationParams = tc.params
 			}
 			if tc.noURL {
 				model.AuthorizationURL = types.StringNull()
@@ -445,6 +453,20 @@ func TestOAuthConnectionReplacement(t *testing.T) {
 		if response.Diagnostics.HasError() || response.RequiresReplace {
 			t.Fatalf("changing %s must update in place: %v", name, response.Diagnostics)
 		}
+	}
+	paramAttr := mustAs[schema.MapAttribute](t, oauthConnectionTestSchema().Attributes["authorization_params"])
+	paramReq := planmodifier.MapRequest{
+		State: state, Plan: plan,
+		StateValue:  oauthStringMap(nil),
+		PlanValue:   oauthStringMap(map[string]string{"resource": "https://mcp.example.com/mcp"}),
+		ConfigValue: oauthStringMap(map[string]string{"resource": "https://mcp.example.com/mcp"}),
+	}
+	var paramResp planmodifier.MapResponse
+	for _, modifier := range paramAttr.PlanModifiers {
+		modifier.PlanModifyMap(ctx, paramReq, &paramResp)
+	}
+	if paramResp.Diagnostics.HasError() || paramResp.RequiresReplace {
+		t.Fatalf("changing authorization_params must update in place: %v", paramResp.Diagnostics)
 	}
 }
 
@@ -688,4 +710,162 @@ func TestOAuthConnectionAllowedOrigins(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOAuthConnectionAuthorizationParams(t *testing.T) {
+	t.Setenv("TF_TEST_OAUTH_CLIENT_SECRET", "synthetic-oauth-client-secret")
+	ctx := context.Background()
+	mcpResource := oauthStringMap(map[string]string{"resource": "https://mcp.example.com/mcp"})
+	empty := oauthStringMap(nil)
+
+	for _, tc := range []struct {
+		name       string
+		configured types.Map
+		wantSent   map[string]any
+		wantState  types.Map
+	}{
+		{
+			name:       "configured params are sent",
+			configured: mcpResource,
+			wantSent:   map[string]any{"resource": "https://mcp.example.com/mcp"},
+			wantState:  mcpResource,
+		},
+		{
+			name:       "explicit empty map is sent",
+			configured: empty,
+			wantSent:   map[string]any{},
+			wantState:  empty,
+		},
+		{
+			name:       "omitted params are left to the API",
+			configured: types.MapUnknown(types.StringType),
+			wantState:  empty,
+		},
+	} {
+		t.Run("create "+tc.name, func(t *testing.T) {
+			var sent map[string]any
+			var present bool
+			res := oauthConnectionTestResource(t, func(w http.ResponseWriter, req *http.Request) {
+				var payload struct {
+					Credential struct {
+						Provider map[string]any `json:"provider"`
+					} `json:"credential"`
+				}
+				decodeJSON(t, req, &payload)
+				if params, ok := payload.Credential.Provider["authorization_params"]; ok {
+					present = true
+					sent = mustAs[map[string]any](t, params)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				writeJSON(t, w, oauthConnectionTestAPI())
+			})
+			plan := oauthConnectionTestModel()
+			plan.AuthorizationParams = tc.configured
+			model, err := res.createOAuthConnection(ctx, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if present != (tc.wantSent != nil) || fmt.Sprint(sent) != fmt.Sprint(tc.wantSent) {
+				t.Errorf("sent authorization_params = (%v, %v), want (%v, %v)", present, sent, tc.wantSent != nil, tc.wantSent)
+			}
+			if !model.AuthorizationParams.Equal(tc.wantState) {
+				t.Errorf("state authorization_params = %v, want %v", model.AuthorizationParams, tc.wantState)
+			}
+		})
+	}
+
+	t.Run("read refreshes params", func(t *testing.T) {
+		res := oauthConnectionTestResource(t, func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/v1/agent-auth/oauth-providers/provider-id" {
+				writeJSON(t, w, oauthProviderAPI{
+					ClientID: "example-client", TokenURL: "https://identity.example.com/token",
+					TokenEndpointAuthMethod: "client_secret_basic", GrantType: oauthGrantAuthorizationCode,
+					AuthorizationParams: map[string]string{"resource": "https://mcp.example.com/mcp"},
+				})
+				return
+			}
+			writeJSON(t, w, oauthConnectionTestAPI())
+		})
+		state := oauthConnectionTestModel()
+		state.ID = types.StringValue("connection-id")
+		state.AuthorizationParams = types.MapNull(types.StringType)
+		model, err := res.readOAuthConnection(ctx, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !model.AuthorizationParams.Equal(mcpResource) {
+			t.Errorf("authorization_params = %v, want %v", model.AuthorizationParams, mcpResource)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		plan, state types.Map
+		wantSent    map[string]string
+	}{
+		{name: "omitted keeps the provider's params", plan: types.MapUnknown(types.StringType), state: mcpResource},
+		{name: "unchanged params are not resent", plan: mcpResource, state: mcpResource},
+		{name: "changed params are sent", plan: mcpResource, state: empty, wantSent: map[string]string{"resource": "https://mcp.example.com/mcp"}},
+		{name: "explicit empty map clears params", plan: empty, state: mcpResource, wantSent: map[string]string{}},
+	} {
+		t.Run("update "+tc.name, func(t *testing.T) {
+			plan, state := oauthConnectionTestModel(), oauthConnectionTestModel()
+			plan.AuthorizationParams, state.AuthorizationParams = tc.plan, tc.state
+			patch, err := oauthProviderPatch(ctx, plan, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, sent := patch["authorization_params"]
+			if sent != (tc.wantSent != nil) {
+				t.Fatalf("authorization_params sent = %v, want %v (%v)", sent, tc.wantSent != nil, got)
+			}
+			if tc.wantSent != nil && fmt.Sprint(got) != fmt.Sprint(tc.wantSent) {
+				t.Errorf("authorization_params = %v, want %v", got, tc.wantSent)
+			}
+		})
+	}
+
+	t.Run("update preserves state when plan is unknown", func(t *testing.T) {
+		state, plan := oauthConnectionTestModel(), oauthConnectionTestModel()
+		state.ID, state.OAuthProviderID = types.StringValue("connection-id"), types.StringValue("provider-id")
+		plan.ID, plan.OAuthProviderID = state.ID, state.OAuthProviderID
+		state.AuthorizationParams = mcpResource
+		plan.AuthorizationParams = types.MapUnknown(types.StringType)
+		plan.DisplayName = types.StringValue("Renamed")
+		res := oauthConnectionTestResource(t, func(w http.ResponseWriter, req *http.Request) {
+			switch req.Method + " " + req.URL.Path {
+			case "PATCH /v1/agent-auth/oauth-providers/provider-id":
+				var payload map[string]any
+				decodeJSON(t, req, &payload)
+				if _, ok := payload["authorization_params"]; ok {
+					t.Errorf("omitted authorization_params must not be sent: %v", payload)
+				}
+				writeJSON(t, w, map[string]any{})
+			case "PATCH /v1/agent-auth/connections/connection-id":
+				result := oauthConnectionTestAPI()
+				result.DisplayName = "Renamed"
+				writeJSON(t, w, result)
+			default:
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		stateVal := tfsdk.State{Schema: oauthConnectionTestSchema()}
+		if diags := stateVal.Set(ctx, state); diags.HasError() {
+			t.Fatal(diags)
+		}
+		resp := resource.UpdateResponse{State: stateVal}
+		res.Update(ctx, resource.UpdateRequest{Plan: oauthConnectionTestPlan(t, plan), State: stateVal}, &resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatal(resp.Diagnostics)
+		}
+		var updated oauthConnectionModel
+		if diags := resp.State.Get(ctx, &updated); diags.HasError() {
+			t.Fatal(diags)
+		}
+		if !updated.AuthorizationParams.Equal(mcpResource) {
+			t.Errorf("state authorization_params = %v, want %v", updated.AuthorizationParams, mcpResource)
+		}
+	})
 }

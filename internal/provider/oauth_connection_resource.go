@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
@@ -53,6 +54,7 @@ type oauthConnectionModel struct {
 	ClientSecretVersion     types.String `tfsdk:"client_secret_version"`
 	GrantType               types.String `tfsdk:"grant_type"`
 	AuthorizationURL        types.String `tfsdk:"authorization_url"`
+	AuthorizationParams     types.Map    `tfsdk:"authorization_params"`
 	TokenURL                types.String `tfsdk:"token_url"`
 	TokenEndpointAuthMethod types.String `tfsdk:"token_endpoint_auth_method"`
 	DefaultScopes           types.Set    `tfsdk:"default_scopes"`
@@ -71,14 +73,15 @@ type oauthConnectionAPI struct {
 }
 
 type oauthProviderAPI struct {
-	ClientID                string   `json:"client_id"`
-	AuthorizationURL        string   `json:"authorization_url"`
-	TokenURL                string   `json:"token_url"`
-	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
-	GrantType               string   `json:"grant_type"`
-	DefaultScopes           []string `json:"default_scopes"`
-	AllowedScopes           []string `json:"allowed_scopes"`
-	AllowedOrigins          []string `json:"allowed_origins"`
+	ClientID                string            `json:"client_id"`
+	AuthorizationURL        string            `json:"authorization_url"`
+	AuthorizationParams     map[string]string `json:"authorization_params"`
+	TokenURL                string            `json:"token_url"`
+	TokenEndpointAuthMethod string            `json:"token_endpoint_auth_method"`
+	GrantType               string            `json:"grant_type"`
+	DefaultScopes           []string          `json:"default_scopes"`
+	AllowedScopes           []string          `json:"allowed_scopes"`
+	AllowedOrigins          []string          `json:"allowed_origins"`
 }
 
 func NewOAuthConnectionResource() resource.Resource {
@@ -131,7 +134,12 @@ func (r *oauthConnectionResource) Schema(_ context.Context, _ resource.SchemaReq
 				Validators:          []validator.String{stringvalidator.OneOf(oauthGrantAuthorizationCode, oauthGrantClientCredentials)},
 				PlanModifiers:       replace,
 			},
-			"authorization_url":          authorizationURL,
+			"authorization_url": authorizationURL,
+			"authorization_params": schema.MapAttribute{
+				Optional: true, Computed: true, ElementType: types.StringType,
+				PlanModifiers:       []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Extra query parameters added to the OAuth authorization URL (for example `resource` for RFC 8707 MCP resource indicators, which LangSmith also sends on token requests). Must be omitted for `client_credentials`. When omitted, the provider's current parameters are kept. Updates in place and refreshes existing tokens.",
+			},
 			"token_url":                  inPlace("OAuth token endpoint URL. Updates the owned provider in place."),
 			"token_endpoint_auth_method": authMethod,
 			"default_scopes":             scopes("Default OAuth scopes. Defaults to an empty set. Updates in place."),
@@ -159,6 +167,9 @@ func (r *oauthConnectionResource) ValidateConfig(ctx context.Context, req resour
 		case !clientCredentials && config.AuthorizationURL.IsNull():
 			resp.Diagnostics.AddAttributeError(path.Root("authorization_url"), "Missing OAuth Authorization URL", errOAuthAuthorizationURL.Error())
 		}
+	}
+	if !config.GrantType.IsUnknown() && clientCredentials && !config.AuthorizationParams.IsNull() && !config.AuthorizationParams.IsUnknown() && len(config.AuthorizationParams.Elements()) > 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("authorization_params"), "Unexpected OAuth Authorization Params", errOAuthClientCredentialsAuthorizationParams.Error())
 	}
 	if config.TokenEndpointAuthMethod.IsUnknown() || config.TokenEndpointAuthMethod.IsNull() || config.ClientSecretEnv.IsUnknown() {
 		return
@@ -239,6 +250,13 @@ func (r *oauthConnectionResource) createOAuthConnection(ctx context.Context, pla
 	} else {
 		plan.AllowedOrigins = oauthScopeSet(nil)
 	}
+	if params, configured, err := oauthAuthorizationParams(ctx, plan); err != nil {
+		return plan, err
+	} else if configured {
+		provider["authorization_params"] = params
+	} else {
+		plan.AuthorizationParams = oauthStringMap(nil)
+	}
 	payload := map[string]any{
 		"slug": plan.Slug.ValueString(), "display_name": plan.DisplayName.ValueString(),
 		"credential": map[string]any{"kind": "oauth2", "provider": provider},
@@ -293,6 +311,7 @@ func (r *oauthConnectionResource) readOAuthConnection(ctx context.Context, state
 	if provider.AuthorizationURL != "" {
 		model.AuthorizationURL = types.StringValue(provider.AuthorizationURL)
 	}
+	model.AuthorizationParams = oauthStringMap(provider.AuthorizationParams)
 	model.TokenURL = types.StringValue(provider.TokenURL)
 	model.TokenEndpointAuthMethod = types.StringValue(provider.TokenEndpointAuthMethod)
 	model.DefaultScopes = oauthScopeSet(provider.DefaultScopes)
@@ -320,6 +339,12 @@ func (r *oauthConnectionResource) Update(ctx context.Context, req resource.Updat
 		model.AllowedOrigins = state.AllowedOrigins
 		if model.AllowedOrigins.IsNull() || model.AllowedOrigins.IsUnknown() {
 			model.AllowedOrigins = oauthScopeSet(nil)
+		}
+	}
+	if model.AuthorizationParams.IsUnknown() {
+		model.AuthorizationParams = state.AuthorizationParams
+		if model.AuthorizationParams.IsNull() || model.AuthorizationParams.IsUnknown() {
+			model.AuthorizationParams = oauthStringMap(nil)
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
@@ -383,6 +408,11 @@ func oauthProviderPatch(ctx context.Context, plan, state oauthConnectionModel) (
 		return nil, err
 	} else if configured && !plan.AllowedOrigins.Equal(state.AllowedOrigins) {
 		provider["allowed_origins"] = origins
+	}
+	if params, configured, err := oauthAuthorizationParams(ctx, plan); err != nil {
+		return nil, err
+	} else if configured && !plan.AuthorizationParams.Equal(state.AuthorizationParams) {
+		provider["authorization_params"] = params
 	}
 	public := plan.TokenEndpointAuthMethod.ValueString() == "none"
 	switch {
@@ -448,6 +478,27 @@ func oauthAllowedOrigins(ctx context.Context, plan oauthConnectionModel) ([]stri
 	return origins, true, nil
 }
 
+// oauthAuthorizationParams reports the configured authorization query
+// parameters. An omitted attribute leaves the provider's parameters as they are.
+func oauthAuthorizationParams(ctx context.Context, plan oauthConnectionModel) (map[string]string, bool, error) {
+	if plan.AuthorizationParams.IsNull() || plan.AuthorizationParams.IsUnknown() {
+		return nil, false, nil
+	}
+	params := map[string]string{}
+	if diags := plan.AuthorizationParams.ElementsAs(ctx, &params, false); diags.HasError() {
+		return nil, false, errors.New("invalid authorization_params")
+	}
+	return params, true, nil
+}
+
+func oauthStringMap(values map[string]string) types.Map {
+	elements := make(map[string]attr.Value, len(values))
+	for key, value := range values {
+		elements[key] = types.StringValue(value)
+	}
+	return types.MapValueMust(types.StringType, elements)
+}
+
 func oauthScopeSet(scopes []string) types.Set {
 	values := make([]attr.Value, len(scopes))
 	for i, scope := range scopes {
@@ -480,12 +531,13 @@ var errOAuthPublicClientSecret = errors.New("client_secret_env must be omitted w
 var errOAuthGrantType = errors.New("only authorization_code and client_credentials OAuth providers are supported by this resource")
 var errOAuthAuthorizationURL = errors.New("authorization_url is required for authorization_code")
 var errOAuthClientCredentialsAuthorizationURL = errors.New("authorization_url must be omitted for client_credentials")
+var errOAuthClientCredentialsAuthorizationParams = errors.New("authorization_params must be omitted for client_credentials")
 var errOAuthClientCredentialsPublic = errors.New("client_credentials requires client_secret_basic or client_secret_post")
 
 var errOAuthProviderMissing = errors.New("the connection's OAuth provider was not found; verify access or explicitly replace the connection")
 
 func oauthConnectionError(err error) string {
-	for _, safe := range []error{errOAuthSecretEnv, errOAuthPublicClientSecret, errOAuthGrantType, errOAuthProviderMissing} {
+	for _, safe := range []error{errOAuthSecretEnv, errOAuthPublicClientSecret, errOAuthGrantType, errOAuthClientCredentialsAuthorizationParams, errOAuthProviderMissing} {
 		if errors.Is(err, safe) {
 			return safe.Error()
 		}
