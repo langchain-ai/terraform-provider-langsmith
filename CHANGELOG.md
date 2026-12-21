@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.26](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.25...v0.0.26) (2026-12-21)
+
+
+### Features
+
+* **agent-auth:** private_key_jwt for workspace OAuth providers ([361aa21](https://github.com/langchain-ai/terraform-provider-langsmith/commit/361aa21cfcdb8b4e87de838d87e4344067d93ee1))
+
+
+### Bug Fixes
+
+* **terraform:** set allowed_origins on OAuth connections; allow Modal's ([f6ec349](https://github.com/langchain-ai/terraform-provider-langsmith/commit/f6ec349d2268ac3f37137d8e31551890a2cdb9b8))
+* **terraform:** set authorization_params on OAuth connections; bind Modal MCP resource ([6e7c748](https://github.com/langchain-ai/terraform-provider-langsmith/commit/6e7c7486a1b865699296ba8bb799d382ea863df2))
+
 ## [0.0.25](https://github.com/langchain-ai/terraform-provider-langsmith/compare/v0.0.24...v0.0.25) (2026-12-16)
 
 
